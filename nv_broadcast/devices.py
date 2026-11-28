@@ -131,6 +131,12 @@ def _pretty_audio_name(node_name: str) -> str:
         return "NVIDIA Broadcast (Microphone)"
     if "nv_broadcast_speaker" in node_name:
         return "NVIDIA Broadcast (Speakers)"
+    if "HiFi__Headset" in node_name:
+        return "Wired Headset Microphone (3.5mm)"
+    if "HiFi__Mic2" in node_name:
+        return "Headset / Stereo Microphone (3.5mm)"
+    if "HiFi__Mic1" in node_name:
+        return "Built-in Laptop Microphone"
     if "HiFi__Mic" in node_name:
         return "Built-in Laptop Microphone"
     if "HiFi__Headphones" in node_name:

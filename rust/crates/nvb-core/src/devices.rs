@@ -89,8 +89,21 @@ pub fn pretty_audio_name(node_name: &str) -> String {
     if node_name.contains("nv_broadcast_speaker") {
         return "NVIDIA Broadcast (Speakers)".to_string();
     }
-    if node_name.contains("HiFi__Mic") {
+    if node_name.contains("HiFi__Headset") {
+        return "Wired Headset Microphone (3.5mm)".to_string();
+    }
+    if node_name.contains("HiFi__Mic2") {
+        return "Headset / Stereo Microphone (3.5mm)".to_string();
+    }
+    if node_name.contains("HiFi__Mic1") {
         return "Built-in Laptop Microphone".to_string();
+    }
+    if let Some((_, rest)) = node_name.split_once("HiFi__Mic") {
+        let tail = rest.split("__").next().unwrap_or("");
+        if tail.is_empty() {
+            return "Built-in Laptop Microphone".to_string();
+        }
+        return format!("External / Laptop Microphone (Mic{tail})");
     }
     if node_name.contains("HiFi__Headphones") {
         return "Wired Headphones (3.5mm)".to_string();
@@ -543,15 +556,17 @@ mod tests {
     fn parses_pactl_short_output_and_virtual_flags() {
         let sample = "\
 42\talsa_input.pci-0000_00_1f.3.HiFi__Mic1__source\tPipeWire\ts32le 2ch 48000Hz\tRUNNING
+43\talsa_input.pci-0000_00_1f.3.HiFi__Mic2__source\tPipeWire\ts24-32le 2ch 48000Hz\tSUSPENDED
 99\tnv_broadcast_mic\tPipeWire\ts16le 1ch 48000Hz\tIDLE
 101\talsa_output.pci.monitor\tPipeWire\ts32le 2ch 48000Hz\tIDLE
 ";
         let devs = parse_pactl_short(sample, "microphone", "alsa_input.pci-0000_00_1f.3.HiFi__Mic1__source");
-        assert_eq!(devs.len(), 3);
+        assert_eq!(devs.len(), 4);
         assert!(devs[0].is_default);
         assert!(!devs[0].is_virtual);
         assert_eq!(devs[0].description, "Built-in Laptop Microphone");
-        assert!(devs[1].is_virtual);
-        assert!(devs[2].is_monitor);
+        assert_eq!(devs[1].description, "Headset / Stereo Microphone (3.5mm)");
+        assert!(devs[2].is_virtual);
+        assert!(devs[3].is_monitor);
     }
 }

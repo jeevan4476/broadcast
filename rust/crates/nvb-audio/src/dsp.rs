@@ -274,6 +274,9 @@ pub struct AudioProcessor {
     rn_out_buf: VecDeque<f32>,
     rn_frame_in: [f32; RNNOISE_FRAME_SAMPLES],
     rn_frame_out: [f32; RNNOISE_FRAME_SAMPLES],
+    rn_dry_delay: [f32; RNNOISE_FRAME_SAMPLES],
+    rn_dry_pos: usize,
+    rn_atten_gain: f32,
     last_speech_prob: f64,
     vad_hold_frames: u32,
 
@@ -290,6 +293,7 @@ pub struct AudioProcessor {
     ola_tail: [f32; STFT_HOP_SIZE],
     noise_psd: [f64; STFT_BINS],
     reverb_env: [f64; STFT_BINS],
+    stft_prev_gain: [f64; STFT_BINS],
     frames_seen: u64,
 
     // Filters & dynamics
@@ -311,9 +315,13 @@ impl AudioProcessor {
         let fft_time_buf = vec![0.0_f32; STFT_FRAME_SIZE];
         let fft_spec_buf = vec![Complex::new(0.0_f32, 0.0_f32); STFT_BINS];
 
+        // Symmetric sqrt-Hann window for BOTH analysis and synthesis:
+        // sqrt(hann)^2 = hann (exact 50% OLA COLA = 1.0) while tapering IFFT frame edges
+        // smoothly to zero so per-bin spectral gain changes never cause 256-sample crackling.
         let mut hann_window = [0.0_f32; STFT_FRAME_SIZE];
         for (i, slot) in hann_window.iter_mut().enumerate() {
-            *slot = (0.5 * (1.0 - (2.0 * PI * i as f64 / STFT_FRAME_SIZE as f64).cos())) as f32;
+            let h = 0.5 * (1.0 - (2.0 * PI * i as f64 / STFT_FRAME_SIZE as f64).cos());
+            *slot = h.sqrt() as f32;
         }
 
         let (rnnoise, backend_name) = if sample_rate == SAMPLE_RATE {
@@ -324,6 +332,10 @@ impl AudioProcessor {
 
         let mut stft_in_buf = VecDeque::with_capacity(STFT_FRAME_SIZE * 4);
         stft_in_buf.resize(STFT_HOP_SIZE, 0.0);
+        // Pre-seed 1 STFT frame (512 samples) so 480-sample live calls never underflow
+        // between 256-sample OLA hops (zero mid-stream silence gaps).
+        let mut stft_out_buf = VecDeque::with_capacity(STFT_FRAME_SIZE * 4);
+        stft_out_buf.resize(STFT_FRAME_SIZE, 0.0);
 
         Self {
             sample_rate,
@@ -337,6 +349,9 @@ impl AudioProcessor {
             rn_out_buf: VecDeque::with_capacity(RNNOISE_FRAME_SAMPLES * 4),
             rn_frame_in: [0.0; RNNOISE_FRAME_SAMPLES],
             rn_frame_out: [0.0; RNNOISE_FRAME_SAMPLES],
+            rn_dry_delay: [0.0; RNNOISE_FRAME_SAMPLES],
+            rn_dry_pos: 0,
+            rn_atten_gain: 1.0,
             last_speech_prob: 0.0,
             vad_hold_frames: 0,
             r2c,
@@ -347,10 +362,11 @@ impl AudioProcessor {
             fft_spec_buf,
             hann_window,
             stft_in_buf,
-            stft_out_buf: VecDeque::with_capacity(STFT_FRAME_SIZE * 4),
+            stft_out_buf,
             ola_tail: [0.0; STFT_HOP_SIZE],
             noise_psd: [1e-6; STFT_BINS],
             reverb_env: [0.0; STFT_BINS],
+            stft_prev_gain: [1.0; STFT_BINS],
             frames_seen: 0,
             highpass: BiquadHighPass::new(),
             studio_eq: StudioVoiceEq::new(sample_rate),
@@ -366,14 +382,19 @@ impl AudioProcessor {
         }
         self.rn_in_buf.clear();
         self.rn_out_buf.clear();
+        self.rn_dry_delay.fill(0.0);
+        self.rn_dry_pos = 0;
+        self.rn_atten_gain = 1.0;
         self.last_speech_prob = 0.0;
         self.vad_hold_frames = 0;
         self.stft_in_buf.clear();
         self.stft_in_buf.resize(STFT_HOP_SIZE, 0.0);
         self.stft_out_buf.clear();
+        self.stft_out_buf.resize(STFT_FRAME_SIZE, 0.0);
         self.ola_tail.fill(0.0);
         self.noise_psd.fill(1e-6);
         self.reverb_env.fill(0.0);
+        self.stft_prev_gain.fill(1.0);
         self.frames_seen = 0;
         self.highpass.reset();
         self.studio_eq.reset();
@@ -454,7 +475,7 @@ impl AudioProcessor {
                 .process_in_place(work, &cfg.studio_voice_profile);
         }
 
-        // 4. Smooth Attack/Release Noise Gate
+        // 4. Smooth Attack/Release Noise Gate (per-sample linear ramp eliminates clicks)
         let mut gate_open = true;
         if cfg.noise_gate_enabled {
             let gate_thresh_db = cfg.noise_gate_db;
@@ -464,16 +485,19 @@ impl AudioProcessor {
             } else {
                 chunk_rms_db >= gate_thresh_db
             };
+            let prev_gate = self.gate_gain;
             let target_gate = if gate_open { 1.0 } else { 0.04 };
-            let coeff = if target_gate > self.gate_gain { 0.45 } else { 0.08 };
-            self.gate_gain += coeff * (target_gate - self.gate_gain);
-            let g = self.gate_gain as f32;
-            for s in work.iter_mut() {
+            let coeff = if target_gate > prev_gate { 0.45 } else { 0.08 };
+            self.gate_gain = prev_gate + coeff * (target_gate - prev_gate);
+            let n = work.len().max(1) as f64;
+            let step = (self.gate_gain - prev_gate) / n;
+            for (i, s) in work.iter_mut().enumerate() {
+                let g = (prev_gate + step * (i + 1) as f64) as f32;
                 *s *= g;
             }
         }
 
-        // 5. Speech-gated Voice Auto-Gain (ONLY boosts real speech, NEVER amplifies room noise!)
+        // 5. Speech-gated Voice Auto-Gain (per-sample smooth ramp, never amplifies room noise)
         if cfg.auto_gain_enabled || sv_on {
             let target_db = cfg.auto_gain_target_db;
             let (chunk_rms_db, _) = compute_rms_db(work);
@@ -482,15 +506,18 @@ impl AudioProcessor {
             } else {
                 chunk_rms_db > -34.0
             };
+            let prev_agc = self.agc_gain;
             if is_speech {
                 let desired_db = (target_db - chunk_rms_db).clamp(-6.0, 12.0);
                 let desired_lin = 10.0_f64.powf(desired_db / 20.0);
-                self.agc_gain = 0.85 * self.agc_gain + 0.15 * desired_lin;
+                self.agc_gain = 0.85 * prev_agc + 0.15 * desired_lin;
             } else {
-                self.agc_gain = 0.96 * self.agc_gain + 0.04 * 1.0;
+                self.agc_gain = 0.96 * prev_agc + 0.04 * 1.0;
             }
-            let gain = self.agc_gain;
-            for s in work.iter_mut() {
+            let n = work.len().max(1) as f64;
+            let step = (self.agc_gain - prev_agc) / n;
+            for (i, s) in work.iter_mut().enumerate() {
+                let gain = prev_agc + step * (i + 1) as f64;
                 let mut v = f64::from(*s) * gain;
                 let a = v.abs();
                 if a > 0.85 {
@@ -530,20 +557,33 @@ impl AudioProcessor {
             let p = f64::from(rnnoise.process_frame(&mut self.rn_frame_out, &self.rn_frame_in));
             self.last_speech_prob = p;
             if p > 0.35 {
-                self.vad_hold_frames = 18;
+                self.vad_hold_frames = 14;
             } else if self.vad_hold_frames > 0 {
                 self.vad_hold_frames -= 1;
             }
-            let atten = if self.vad_hold_frames == 0 && strength > 0.45 {
-                (1.0 - 0.85 * strength * (1.0 - p)).max(0.08) as f32
+            let target_atten = if self.vad_hold_frames == 0 && strength > 0.45 {
+                (1.0 - 0.92 * strength * (1.0 - p)).max(0.05) as f32
             } else {
                 1.0_f32
             };
+            let prev_atten = self.rn_atten_gain;
+            let atten_coeff = if target_atten > prev_atten { 0.65_f32 } else { 0.40_f32 };
+            self.rn_atten_gain = prev_atten + atten_coeff * (target_atten - prev_atten);
+            let atten_step = (self.rn_atten_gain - prev_atten) / RNNOISE_FRAME_SAMPLES as f32;
+
             let inv = 1.0_f32 / 32768.0_f32;
             let dry = 1.0_f32 - s;
-            for (w, &den) in work.iter_mut().zip(self.rn_frame_out.iter()) {
-                let d = den * inv * atten;
-                *w = (*w) * dry + d * s;
+            for (i, (w, &den)) in work.iter_mut().zip(self.rn_frame_out.iter()).enumerate() {
+                // Delay-align dry signal by RNNOISE_FRAME_SAMPLES (10 ms) to match
+                // nnnoiseless internal group delay and prevent comb-filtering / phaser artifacts.
+                let prev_dry = self.rn_dry_delay[self.rn_dry_pos];
+                self.rn_dry_delay[self.rn_dry_pos] = *w;
+                self.rn_dry_pos += 1;
+                if self.rn_dry_pos >= RNNOISE_FRAME_SAMPLES {
+                    self.rn_dry_pos = 0;
+                }
+                let atten = prev_atten + atten_step * (i + 1) as f32;
+                *w = (prev_dry * dry + (den * inv) * s) * atten;
             }
             return p;
         }
@@ -566,16 +606,21 @@ impl AudioProcessor {
             prob_sum += p;
             prob_cnt += 1;
             if p > 0.35 {
-                self.vad_hold_frames = 18;
+                self.vad_hold_frames = 14;
             } else if self.vad_hold_frames > 0 {
                 self.vad_hold_frames -= 1;
             }
-            let atten = if self.vad_hold_frames == 0 && strength > 0.45 {
-                (1.0 - 0.85 * strength * (1.0 - p)).max(0.08) as f32
+            let target_atten = if self.vad_hold_frames == 0 && strength > 0.45 {
+                (1.0 - 0.92 * strength * (1.0 - p)).max(0.05) as f32
             } else {
                 1.0_f32
             };
-            for &den in &self.rn_frame_out {
+            let prev_atten = self.rn_atten_gain;
+            let atten_coeff = if target_atten > prev_atten { 0.65_f32 } else { 0.40_f32 };
+            self.rn_atten_gain = prev_atten + atten_coeff * (target_atten - prev_atten);
+            let atten_step = (self.rn_atten_gain - prev_atten) / RNNOISE_FRAME_SAMPLES as f32;
+            for (i, &den) in self.rn_frame_out.iter().enumerate() {
+                let atten = prev_atten + atten_step * (i + 1) as f32;
                 self.rn_out_buf.push_back(den * inv * atten);
             }
         }
@@ -586,20 +631,33 @@ impl AudioProcessor {
 
         let n = work.len();
         let dry = 1.0_f32 - s;
+        let dry_atten = self.rn_atten_gain;
         if self.rn_out_buf.len() >= n {
             for w in work.iter_mut() {
+                let prev_dry = self.rn_dry_delay[self.rn_dry_pos];
+                self.rn_dry_delay[self.rn_dry_pos] = *w;
+                self.rn_dry_pos += 1;
+                if self.rn_dry_pos >= RNNOISE_FRAME_SAMPLES {
+                    self.rn_dry_pos = 0;
+                }
                 let d = self.rn_out_buf.pop_front().unwrap_or(0.0);
-                *w = (*w) * dry + d * s;
+                *w = prev_dry * dry * dry_atten + d * s;
             }
         } else if !self.rn_out_buf.is_empty() {
             let pad = n - self.rn_out_buf.len();
             for (i, w) in work.iter_mut().enumerate() {
+                let prev_dry = self.rn_dry_delay[self.rn_dry_pos];
+                self.rn_dry_delay[self.rn_dry_pos] = *w;
+                self.rn_dry_pos += 1;
+                if self.rn_dry_pos >= RNNOISE_FRAME_SAMPLES {
+                    self.rn_dry_pos = 0;
+                }
                 let d = if i < pad {
                     0.0
                 } else {
                     self.rn_out_buf.pop_front().unwrap_or(0.0)
                 };
-                *w = (*w) * dry + d * s;
+                *w = prev_dry * dry * dry_atten + d * s;
             }
         }
         self.last_speech_prob
@@ -655,12 +713,15 @@ impl AudioProcessor {
                 if echo_on {
                     let renv = 0.88 * self.reverb_env[k] + 0.12 * mag_sq;
                     self.reverb_env[k] = renv;
-                    let late = echo_strength * 0.72 * renv;
+                    let late = echo_strength * 0.60 * renv;
                     let derev = (mag_sq - late).max(0.0) / (mag_sq + 1e-12);
-                    gain *= derev.max(0.10);
+                    gain *= derev.max(0.25);
                 }
 
-                let g = gain as f32;
+                // Temporal gain smoothing suppresses musical-noise / watery artifacts
+                let smooth_gain = 0.45 * self.stft_prev_gain[k] + 0.55 * gain;
+                self.stft_prev_gain[k] = smooth_gain;
+                let g = smooth_gain as f32;
                 self.fft_spec_buf[k] = Complex::new(c.re * g, c.im * g);
             }
             // realfft requires DC and Nyquist imaginary components to be strictly 0.0
@@ -675,11 +736,12 @@ impl AudioProcessor {
 
             let inv_n = 1.0_f32 / STFT_FRAME_SIZE as f32;
             for i in 0..STFT_HOP_SIZE {
-                let s = self.fft_time_buf[i] * inv_n;
+                let s = self.fft_time_buf[i] * inv_n * self.hann_window[i];
                 self.stft_out_buf.push_back(self.ola_tail[i] + s);
             }
             for i in 0..STFT_HOP_SIZE {
-                self.ola_tail[i] = self.fft_time_buf[STFT_HOP_SIZE + i] * inv_n;
+                let idx = STFT_HOP_SIZE + i;
+                self.ola_tail[i] = self.fft_time_buf[idx] * inv_n * self.hann_window[idx];
             }
         }
 
@@ -1039,5 +1101,92 @@ mod tests {
         assert!(graph.contains("afftdn="));
         assert!(graph.contains("acompressor="));
         assert!(graph.contains("dynaudnorm="));
+    }
+
+    #[test]
+    fn stft_sqrt_hann_and_dry_alignment_prevent_crackling_and_midstream_gaps() {
+        let clip = generate_sample_clip("fan_echo", SAMPLE_RATE, 1.0);
+        let cfg_blend = AudioProcessConfig {
+            highpass_enabled: true,
+            highpass_hz: 85.0,
+            noise_removal_enabled: true,
+            noise_removal_strength: 0.85,
+            room_echo_removal_enabled: true,
+            room_echo_removal_strength: 0.5,
+            studio_voice_enabled: false,
+            studio_voice_profile: "default".to_string(),
+            noise_gate_enabled: true,
+            noise_gate_db: -46.0,
+            auto_gain_enabled: false,
+            auto_gain_target_db: -16.0,
+        };
+        let mut proc_blend = AudioProcessor::new(SAMPLE_RATE);
+        let mut out_blend = Vec::with_capacity(clip.len());
+        for chunk in clip.chunks(RNNOISE_FRAME_SAMPLES * 2) {
+            out_blend.extend_from_slice(&proc_blend.process_pcm16(chunk, &cfg_blend));
+        }
+        let samples = pcm16_to_f32(&out_blend);
+
+        // 1. After initial 1024-sample STFT/RNNoise startup latency, verify zero mid-stream hard-zero gaps
+        let mut zero_run = 0usize;
+        let mut max_zero_run = 0usize;
+        for &x in samples.iter().skip(1200) {
+            if x.abs() < 1e-6 {
+                zero_run += 1;
+                max_zero_run = max_zero_run.max(zero_run);
+            } else {
+                zero_run = 0;
+            }
+        }
+        assert!(
+            max_zero_run < 16,
+            "unexpected mid-stream silence gap of {max_zero_run} samples"
+        );
+
+        // 2. Verify sqrt-Hann synthesis prevents 256-sample STFT edge crackling
+        let mut hop_sum = 0.0_f64;
+        let mut hop_cnt = 0usize;
+        let mut int_sum = 0.0_f64;
+        let mut int_cnt = 0usize;
+        for i in 1200..samples.len() {
+            let d = f64::from((samples[i] - samples[i - 1]).abs());
+            if i % STFT_HOP_SIZE == 0 {
+                hop_sum += d;
+                hop_cnt += 1;
+            } else {
+                int_sum += d;
+                int_cnt += 1;
+            }
+        }
+        let ratio = (hop_sum / hop_cnt.max(1) as f64) / (int_sum / int_cnt.max(1) as f64).max(1e-9);
+        assert!(
+            ratio < 1.25,
+            "STFT 256-sample boundary discontinuity ratio too high: {ratio:.2}x"
+        );
+
+        // 3. Verify 480-sample dry-delay alignment keeps 85% blend strongly phase-coherent with 100% wet
+        let cfg_wet = AudioProcessConfig {
+            noise_removal_strength: 1.0,
+            ..cfg_blend
+        };
+        let mut proc_wet = AudioProcessor::new(SAMPLE_RATE);
+        let mut out_wet = Vec::with_capacity(clip.len());
+        for chunk in clip.chunks(RNNOISE_FRAME_SAMPLES * 2) {
+            out_wet.extend_from_slice(&proc_wet.process_pcm16(chunk, &cfg_wet));
+        }
+        let wet_s = pcm16_to_f32(&out_wet);
+        let mut dot = 0.0_f64;
+        let mut nb = 0.0_f64;
+        let mut nw = 0.0_f64;
+        for (&a, &b) in samples.iter().skip(1200).zip(wet_s.iter().skip(1200)) {
+            dot += f64::from(a) * f64::from(b);
+            nb += f64::from(a) * f64::from(a);
+            nw += f64::from(b) * f64::from(b);
+        }
+        let corr = dot / (nb.sqrt() * nw.sqrt()).max(1e-12);
+        assert!(
+            corr > 0.90,
+            "dry/wet blend not phase-aligned (comb filtering): corr={corr:.3}"
+        );
     }
 }

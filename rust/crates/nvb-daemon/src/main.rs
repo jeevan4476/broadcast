@@ -706,10 +706,8 @@ async fn post_mic_config(
     let cfg_clone = {
         let mut cfg = st.config.write().unwrap();
         if let Some(dev) = body.get("device").and_then(Value::as_str) {
-            if cfg.microphone.device != dev {
-                restart = true;
-            }
             cfg.microphone.device = dev.to_string();
+            restart = true;
         }
         if let Some(v) = body.get("highpass_enabled").and_then(Value::as_bool) {
             cfg.microphone.highpass_enabled = v;
@@ -781,10 +779,8 @@ async fn post_spk_config(
     let cfg_clone = {
         let mut cfg = st.config.write().unwrap();
         if let Some(dev) = body.get("device").and_then(Value::as_str) {
-            if cfg.speaker.device != dev {
-                restart = true;
-            }
             cfg.speaker.device = dev.to_string();
+            restart = true;
         }
         let _ = cfg.save_to_path(&st.config_path);
         cfg.clone()
@@ -1158,7 +1154,7 @@ fn main() {
             .await;
 
         state.files.cancel();
-        state.audio.stop_all();
+        state.audio.shutdown();
         if let Ok(mut cam) = state.camera.lock() {
             cam.stop(true);
         }

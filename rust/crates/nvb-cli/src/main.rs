@@ -840,6 +840,14 @@ fn main() -> ExitCode {
             if daemon_file {
                 c.arg("--daemon-file");
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                let err = c.exec();
+                eprintln!("failed to exec nvb-daemon: {err}");
+                ExitCode::FAILURE
+            }
+            #[cfg(not(unix))]
             match c.status() {
                 Ok(st) if st.success() => ExitCode::SUCCESS,
                 Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),

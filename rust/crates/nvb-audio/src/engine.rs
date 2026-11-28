@@ -9,24 +9,24 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use nvb_core::config::BroadcastConfig;
-use nvb_core::devices::{list_audio_devices, run_cmd};
+use nvb_core::devices::{list_audio_devices, run_cmd, AudioDevice};
 use serde_json::{json, Value};
 
 use crate::{
-    build_isolated_pw_cat_args, compute_waveform_peaks, generate_sample_clip, is_pw_link_active,
-    is_virtual_broadcast_node, parse_pw_links, select_port_pairs, write_wav_mono16,
-    AudioMeterReading, AudioProcessConfig, AudioProcessor, PhysicalDevice, PwCatMode,
-    DEFAULT_LATENCY_MS, RNNOISE_FRAME_SAMPLES, SAMPLE_RATE, VIRTUAL_MIC_SINK_NAME,
-    VIRTUAL_MIC_SOURCE_NAME, VIRTUAL_SPEAKER_SINK_NAME,
+    build_isolated_pw_cat_args, compute_rms_db, compute_waveform_peaks, generate_sample_clip,
+    is_pw_link_active, is_virtual_broadcast_node, parse_pw_links, pcm16_to_f32,
+    select_port_pairs, write_wav_mono16, AudioMeterReading, AudioProcessConfig, AudioProcessor,
+    PhysicalDevice, PwCatMode, DEFAULT_LATENCY_MS, RNNOISE_FRAME_SAMPLES, SAMPLE_RATE,
+    VIRTUAL_MIC_SINK_NAME, VIRTUAL_MIC_SOURCE_NAME, VIRTUAL_SPEAKER_SINK_NAME,
 };
 
-const MIC_CAPTURE_NODE: &str = "nv_broadcast_mic_capture";
-const MIC_PLAYBACK_NODE: &str = "nv_broadcast_mic_playback";
-const SPK_CAPTURE_NODE: &str = "nv_broadcast_spk_capture";
-const SPK_PLAYBACK_NODE: &str = "nv_broadcast_spk_playback";
+const MIC_CAPTURE_NODE: &str = "nvb_mic_cap";
+const MIC_PLAYBACK_NODE: &str = "nvb_mic_feed";
+const SPK_CAPTURE_NODE: &str = "nvb_spk_cap";
+const SPK_PLAYBACK_NODE: &str = "nvb_spk_out";
 
 #[derive(Debug, Default)]
 pub struct PipeWireVirtualManager {
@@ -48,34 +48,17 @@ impl PipeWireVirtualManager {
 
     pub fn ensure_virtual_mic(&mut self) -> Result<(), String> {
         let nodes = Self::find_existing_virtual_nodes();
-        if !nodes["virtual_mic_sink"].as_bool().unwrap_or(false) {
-            let (ok, out, err) = run_cmd(
-                "pactl",
-                &[
-                    "load-module",
-                    "module-null-sink",
-                    &format!("sink_name={VIRTUAL_MIC_SINK_NAME}"),
-                    "sink_properties=device.description=NVBroadcast_Mic_Bus",
-                    "rate=48000",
-                    "channels=1",
-                ],
-            );
-            if !ok {
-                return Err(format!("Failed to create virtual mic bus: {err}"));
-            }
-            self.mic_sink_mod = Some(out);
-        }
         if !nodes["virtual_mic_source"].as_bool().unwrap_or(false) {
             let (ok, out, err) = run_cmd(
                 "pactl",
                 &[
                     "load-module",
-                    "module-remap-source",
-                    &format!("master={VIRTUAL_MIC_SINK_NAME}.monitor"),
-                    &format!("source_name={VIRTUAL_MIC_SOURCE_NAME}"),
-                    "source_properties=device.description=\"NVIDIA Broadcast (Microphone)\"",
+                    "module-null-sink",
+                    "media.class=Audio/Source/Virtual",
+                    &format!("sink_name={VIRTUAL_MIC_SOURCE_NAME}"),
+                    "sink_properties=device.description=\"NVIDIA\\ Broadcast\\ (Microphone)\"",
+                    "channel_map=mono",
                     "rate=48000",
-                    "channels=1",
                 ],
             );
             if !ok {
@@ -95,7 +78,7 @@ impl PipeWireVirtualManager {
                     "load-module",
                     "module-null-sink",
                     &format!("sink_name={VIRTUAL_SPEAKER_SINK_NAME}"),
-                    "sink_properties=device.description=\"NVIDIA Broadcast (Speakers)\"",
+                    "sink_properties=device.description=\"NVIDIA\\ Broadcast\\ (Speakers)\"",
                     "rate=48000",
                     "channels=2",
                 ],
@@ -106,6 +89,17 @@ impl PipeWireVirtualManager {
             self.spk_sink_mod = Some(out);
         }
         Ok(())
+    }
+
+    pub fn unlink_nodes(src_node: &str, dst_node: &str) {
+        let (_, raw_links, _) = run_cmd("pw-link", &["-l"]);
+        let src_prefix = format!("{src_node}:");
+        let dst_prefix = format!("{dst_node}:");
+        for (s, d) in parse_pw_links(&raw_links) {
+            if s.starts_with(&src_prefix) && d.starts_with(&dst_prefix) {
+                let _ = run_cmd("pw-link", &["-d", &s, &d]);
+            }
+        }
     }
 
     pub fn link_nodes(src_node: &str, dst_node: &str) -> Result<(), String> {
@@ -145,7 +139,7 @@ impl PipeWireVirtualManager {
             }
         } else {
             let (mics, _, _, _) = list_audio_devices(false, false);
-            if let Some(phys) = mics.first() {
+            if let Some(phys) = pick_preferred_physical_device(&mics) {
                 let (ok, _, err) = run_cmd("pactl", &["set-default-source", &phys.name]);
                 if ok {
                     (true, format!("Restored default microphone to {}", phys.description))
@@ -168,7 +162,7 @@ impl PipeWireVirtualManager {
             }
         } else {
             let (_, spks, _, _) = list_audio_devices(false, false);
-            if let Some(phys) = spks.first() {
+            if let Some(phys) = pick_preferred_physical_device(&spks) {
                 let (ok, _, err) = run_cmd("pactl", &["set-default-sink", &phys.name]);
                 if ok {
                     (true, format!("Restored default speaker to {}", phys.description))
@@ -180,10 +174,89 @@ impl PipeWireVirtualManager {
             }
         }
     }
+
+    /// Restore physical defaults (if virtual Broadcast nodes were active defaults)
+    /// and unload all virtual PipeWire modules created by Broadcast.
+    pub fn cleanup_all(&mut self) {
+        let (_, def_src, _) = run_cmd("pactl", &["get-default-source"]);
+        if def_src.trim() == VIRTUAL_MIC_SOURCE_NAME {
+            let _ = Self::set_virtual_mic_as_default(false);
+        }
+        let (_, def_sink, _) = run_cmd("pactl", &["get-default-sink"]);
+        if def_sink.trim() == VIRTUAL_SPEAKER_SINK_NAME {
+            let _ = Self::set_virtual_speakers_as_default(false);
+        }
+
+        for id in [
+            self.mic_src_mod.take(),
+            self.mic_sink_mod.take(),
+            self.spk_sink_mod.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !id.trim().is_empty() {
+                let _ = run_cmd("pactl", &["unload-module", id.trim()]);
+            }
+        }
+
+        // Also sweep any leftover modules matching our virtual node names
+        let (_, mods, _) = run_cmd("pactl", &["list", "short", "modules"]);
+        for line in mods.lines() {
+            if line.contains(VIRTUAL_MIC_SOURCE_NAME)
+                || line.contains(VIRTUAL_MIC_SINK_NAME)
+                || line.contains(VIRTUAL_SPEAKER_SINK_NAME)
+            {
+                if let Some(id) = line.split_whitespace().next() {
+                    let _ = run_cmd("pactl", &["unload-module", id]);
+                }
+            }
+        }
+    }
+}
+
+fn link_with_retry(src: &str, dst: &str) {
+    for _ in 0..12 {
+        if PipeWireVirtualManager::link_nodes(src, dst).is_ok() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+}
+
+fn sleep_interruptible(running: &AtomicBool, total: Duration) -> bool {
+    let step = Duration::from_millis(50);
+    let mut elapsed = Duration::ZERO;
+    while elapsed < total {
+        if !running.load(Ordering::Relaxed) {
+            return false;
+        }
+        let chunk = (total - elapsed).min(step);
+        thread::sleep(chunk);
+        elapsed += chunk;
+    }
+    running.load(Ordering::Relaxed)
+}
+
+fn terminate_pids(pids: &[u32]) {
+    for &pid in pids {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 }
 
 fn spawn_pw_cat(mode: PwCatMode, node_name: &str, channels: u32) -> Result<Child, String> {
-    let args = build_isolated_pw_cat_args(mode, node_name, SAMPLE_RATE, channels, DEFAULT_LATENCY_MS);
+    // Playback streams get a 60 ms jitter buffer so ALSA capture clock <-> PipeWire virtual
+    // clock phase jitter never causes periodic 512-sample underruns (ERR=0 in pw-top).
+    let latency_ms = match mode {
+        PwCatMode::Record => DEFAULT_LATENCY_MS,
+        PwCatMode::Playback => 60,
+    };
+    let args = build_isolated_pw_cat_args(mode, node_name, SAMPLE_RATE, channels, latency_ms);
     let mut cmd = Command::new(&args[0]);
     cmd.args(&args[1..]).stderr(Stdio::null());
     match mode {
@@ -234,12 +307,48 @@ fn spk_config_from_broadcast(cfg: &BroadcastConfig) -> AudioProcessConfig {
     }
 }
 
+fn pick_preferred_physical_device(devs: &[AudioDevice]) -> Option<&AudioDevice> {
+    if let Some(def) = devs.iter().find(|d| d.is_default && !d.is_virtual) {
+        return Some(def);
+    }
+    if let Some(non_hdmi) = devs
+        .iter()
+        .find(|d| !d.is_virtual && !d.name.contains("HDMI") && !d.name.contains("hdmi"))
+    {
+        return Some(non_hdmi);
+    }
+    devs.iter().find(|d| !d.is_virtual)
+}
+
+fn deinterleave_stereo_s16(interleaved: &[u8], left: &mut [u8], right: &mut [u8]) {
+    for (i, frame) in interleaved.as_chunks::<4>().0.iter().enumerate() {
+        let off = i * 2;
+        left[off] = frame[0];
+        left[off + 1] = frame[1];
+        right[off] = frame[2];
+        right[off + 1] = frame[3];
+    }
+}
+
+fn interleave_stereo_s16(left: &[u8], right: &[u8], out: &mut [u8]) {
+    for i in 0..(out.len() / 4) {
+        let off = i * 2;
+        let dst = i * 4;
+        out[dst] = left[off];
+        out[dst + 1] = left[off + 1];
+        out[dst + 2] = right[off];
+        out[dst + 3] = right[off + 1];
+    }
+}
+
 /// Real-time audio engine owning virtual microphone and speaker processing bridges.
 pub struct AudioEngine {
     config: Arc<RwLock<BroadcastConfig>>,
     pw: Mutex<PipeWireVirtualManager>,
     mic_running: Arc<AtomicBool>,
     spk_running: Arc<AtomicBool>,
+    mic_pids: Arc<Mutex<Vec<u32>>>,
+    spk_pids: Arc<Mutex<Vec<u32>>>,
     mic_meter: Arc<RwLock<AudioMeterReading>>,
     spk_meter: Arc<RwLock<AudioMeterReading>>,
     mic_thread: Mutex<Option<JoinHandle<()>>>,
@@ -254,6 +363,8 @@ impl AudioEngine {
             pw: Mutex::new(PipeWireVirtualManager::default()),
             mic_running: Arc::new(AtomicBool::new(false)),
             spk_running: Arc::new(AtomicBool::new(false)),
+            mic_pids: Arc::new(Mutex::new(Vec::new())),
+            spk_pids: Arc::new(Mutex::new(Vec::new())),
             mic_meter: Arc::new(RwLock::new(AudioMeterReading {
                 backend: "nnnoiseless".to_string(),
                 ..AudioMeterReading::default()
@@ -306,10 +417,9 @@ impl AudioEngine {
             return PhysicalDevice::try_new(configured).map_err(|e| e.to_string());
         }
         let (mics, _, _, _) = list_audio_devices(false, false);
-        let first = mics
-            .first()
+        let chosen = pick_preferred_physical_device(&mics)
             .ok_or_else(|| "No physical microphone detected".to_string())?;
-        PhysicalDevice::try_new(first.name.clone()).map_err(|e| e.to_string())
+        PhysicalDevice::try_new(chosen.name.clone()).map_err(|e| e.to_string())
     }
 
     fn resolve_physical_speaker(&self) -> Result<PhysicalDevice, String> {
@@ -322,10 +432,9 @@ impl AudioEngine {
             return PhysicalDevice::try_new(configured).map_err(|e| e.to_string());
         }
         let (_, spks, _, _) = list_audio_devices(false, false);
-        let first = spks
-            .first()
+        let chosen = pick_preferred_physical_device(&spks)
             .ok_or_else(|| "No physical speaker detected".to_string())?;
-        PhysicalDevice::try_new(first.name.clone()).map_err(|e| e.to_string())
+        PhysicalDevice::try_new(chosen.name.clone()).map_err(|e| e.to_string())
     }
 
     pub fn start_microphone(&self) -> (bool, String) {
@@ -345,6 +454,7 @@ impl AudioEngine {
         let running = Arc::clone(&self.mic_running);
         let cfg_arc = Arc::clone(&self.config);
         let meter_arc = Arc::clone(&self.mic_meter);
+        let pids_arc = Arc::clone(&self.mic_pids);
         let phys_name = phys.as_str().to_string();
         running.store(true, Ordering::SeqCst);
 
@@ -366,15 +476,40 @@ impl AudioEngine {
                     return;
                 }
             };
+            if let Ok(mut slot) = pids_arc.lock() {
+                *slot = vec![rec.id(), play.id()];
+            }
 
-            thread::sleep(Duration::from_millis(120));
-            let _ = PipeWireVirtualManager::link_nodes(&phys_name, MIC_CAPTURE_NODE);
-            let _ = PipeWireVirtualManager::link_nodes(MIC_PLAYBACK_NODE, VIRTUAL_MIC_SINK_NAME);
+            link_with_retry(&phys_name, MIC_CAPTURE_NODE);
+            link_with_retry(MIC_PLAYBACK_NODE, VIRTUAL_MIC_SOURCE_NAME);
+
+            // Independent self-healing link watchdog so links recover even when pw-cat
+            // is suspended/blocked on `read_exact` (e.g. after laptop suspend or jack replug).
+            let wd_running = Arc::clone(&running);
+            let wd_phys = phys_name.clone();
+            let wd = thread::spawn(move || {
+                while sleep_interruptible(&wd_running, Duration::from_secs(2)) {
+                    let (_, raw_links, _) = run_cmd("pw-link", &["-l"]);
+                    let links = parse_pw_links(&raw_links);
+                    if !is_pw_link_active(&wd_phys, MIC_CAPTURE_NODE, &links) {
+                        let _ = PipeWireVirtualManager::link_nodes(&wd_phys, MIC_CAPTURE_NODE);
+                    }
+                    if !is_pw_link_active(MIC_PLAYBACK_NODE, VIRTUAL_MIC_SOURCE_NAME, &links) {
+                        let _ = PipeWireVirtualManager::link_nodes(
+                            MIC_PLAYBACK_NODE,
+                            VIRTUAL_MIC_SOURCE_NAME,
+                        );
+                    }
+                }
+            });
 
             let mut buf = [0u8; RNNOISE_FRAME_SAMPLES * 2];
-            let mut last_link_check = Instant::now();
 
             if let (Some(mut stdout), Some(mut stdin)) = (rec.stdout.take(), play.stdin.take()) {
+                // Pre-fill 30 ms of silence into the 60 ms playback ring so PipeWire never underruns
+                let prefill = vec![0u8; RNNOISE_FRAME_SAMPLES * 2 * 3];
+                let _ = stdin.write_all(&prefill);
+                let _ = stdin.flush();
                 while running.load(Ordering::Relaxed) {
                     if stdout.read_exact(&mut buf).is_err() {
                         break;
@@ -387,27 +522,22 @@ impl AudioEngine {
                     if stdin.write_all(&out).is_err() {
                         break;
                     }
+                    let _ = stdin.flush();
                     if let Ok(mut m) = meter_arc.write() {
                         *m = proc.last_meter.clone();
-                    }
-                    if last_link_check.elapsed() >= Duration::from_secs(3) {
-                        last_link_check = Instant::now();
-                        let (_, raw_links, _) = run_cmd("pw-link", &["-l"]);
-                        let links = parse_pw_links(&raw_links);
-                        if !is_pw_link_active(&phys_name, MIC_CAPTURE_NODE, &links) {
-                            let _ = PipeWireVirtualManager::link_nodes(&phys_name, MIC_CAPTURE_NODE);
-                        }
-                        if !is_pw_link_active(MIC_PLAYBACK_NODE, VIRTUAL_MIC_SINK_NAME, &links) {
-                            let _ = PipeWireVirtualManager::link_nodes(MIC_PLAYBACK_NODE, VIRTUAL_MIC_SINK_NAME);
-                        }
                     }
                 }
             }
 
+            running.store(false, Ordering::SeqCst);
+            let _ = wd.join();
             let _ = rec.kill();
             let _ = rec.wait();
             let _ = play.kill();
             let _ = play.wait();
+            if let Ok(mut slot) = pids_arc.lock() {
+                slot.clear();
+            }
             running.store(false, Ordering::SeqCst);
         });
 
@@ -422,6 +552,9 @@ impl AudioEngine {
 
     pub fn stop_microphone(&self) {
         self.mic_running.store(false, Ordering::SeqCst);
+        if let Ok(slot) = self.mic_pids.lock() {
+            terminate_pids(&slot);
+        }
         if let Ok(mut slot) = self.mic_thread.lock() {
             if let Some(h) = slot.take() {
                 let _ = h.join();
@@ -446,19 +579,21 @@ impl AudioEngine {
         let running = Arc::clone(&self.spk_running);
         let cfg_arc = Arc::clone(&self.config);
         let meter_arc = Arc::clone(&self.spk_meter);
+        let pids_arc = Arc::clone(&self.spk_pids);
         let phys_name = phys.as_str().to_string();
         running.store(true, Ordering::SeqCst);
 
         let handle = thread::spawn(move || {
-            let mut proc = AudioProcessor::new(SAMPLE_RATE);
-            let mut rec = match spawn_pw_cat(PwCatMode::Record, SPK_CAPTURE_NODE, 1) {
+            let mut proc_l = AudioProcessor::new(SAMPLE_RATE);
+            let mut proc_r = AudioProcessor::new(SAMPLE_RATE);
+            let mut rec = match spawn_pw_cat(PwCatMode::Record, SPK_CAPTURE_NODE, 2) {
                 Ok(c) => c,
                 Err(_) => {
                     running.store(false, Ordering::SeqCst);
                     return;
                 }
             };
-            let mut play = match spawn_pw_cat(PwCatMode::Playback, SPK_PLAYBACK_NODE, 1) {
+            let mut play = match spawn_pw_cat(PwCatMode::Playback, SPK_PLAYBACK_NODE, 2) {
                 Ok(c) => c,
                 Err(_) => {
                     let _ = rec.kill();
@@ -467,13 +602,56 @@ impl AudioEngine {
                     return;
                 }
             };
+            if let Ok(mut slot) = pids_arc.lock() {
+                *slot = vec![rec.id(), play.id()];
+            }
 
-            thread::sleep(Duration::from_millis(120));
-            let _ = PipeWireVirtualManager::link_nodes(VIRTUAL_SPEAKER_SINK_NAME, SPK_CAPTURE_NODE);
-            let _ = PipeWireVirtualManager::link_nodes(SPK_PLAYBACK_NODE, &phys_name);
+            link_with_retry(VIRTUAL_SPEAKER_SINK_NAME, SPK_CAPTURE_NODE);
+            link_with_retry(SPK_PLAYBACK_NODE, &phys_name);
 
-            let mut buf = [0u8; RNNOISE_FRAME_SAMPLES * 2];
+            // Independent self-healing & hot-plug watchdog (runs even when idle/suspended)
+            let wd_running = Arc::clone(&running);
+            let wd_cfg = Arc::clone(&cfg_arc);
+            let mut wd_phys = phys_name.clone();
+            let wd = thread::spawn(move || {
+                while sleep_interruptible(&wd_running, Duration::from_secs(2)) {
+                    let is_auto = wd_cfg
+                        .read()
+                        .map(|c| c.speaker.device.is_empty() || c.speaker.device == "auto")
+                        .unwrap_or(true);
+                    if is_auto {
+                        let (_, spks, _, _) = list_audio_devices(false, false);
+                        if let Some(pref) = pick_preferred_physical_device(&spks) {
+                            if pref.name != wd_phys {
+                                PipeWireVirtualManager::unlink_nodes(SPK_PLAYBACK_NODE, &wd_phys);
+                                wd_phys = pref.name.clone();
+                                let _ = PipeWireVirtualManager::link_nodes(SPK_PLAYBACK_NODE, &wd_phys);
+                            }
+                        }
+                    }
+                    let (_, raw_links, _) = run_cmd("pw-link", &["-l"]);
+                    let links = parse_pw_links(&raw_links);
+                    if !is_pw_link_active(VIRTUAL_SPEAKER_SINK_NAME, SPK_CAPTURE_NODE, &links) {
+                        let _ = PipeWireVirtualManager::link_nodes(
+                            VIRTUAL_SPEAKER_SINK_NAME,
+                            SPK_CAPTURE_NODE,
+                        );
+                    }
+                    if !is_pw_link_active(SPK_PLAYBACK_NODE, &wd_phys, &links) {
+                        let _ = PipeWireVirtualManager::link_nodes(SPK_PLAYBACK_NODE, &wd_phys);
+                    }
+                }
+            });
+
+            let mut buf = [0u8; RNNOISE_FRAME_SAMPLES * 4];
+            let mut left_in = vec![0u8; RNNOISE_FRAME_SAMPLES * 2];
+            let mut right_in = vec![0u8; RNNOISE_FRAME_SAMPLES * 2];
+            let mut stereo_out = vec![0u8; RNNOISE_FRAME_SAMPLES * 4];
+
             if let (Some(mut stdout), Some(mut stdin)) = (rec.stdout.take(), play.stdin.take()) {
+                let prefill = vec![0u8; RNNOISE_FRAME_SAMPLES * 4 * 3];
+                let _ = stdin.write_all(&prefill);
+                let _ = stdin.flush();
                 while running.load(Ordering::Relaxed) {
                     if stdout.read_exact(&mut buf).is_err() {
                         break;
@@ -482,20 +660,47 @@ impl AudioEngine {
                         .read()
                         .map(|c| spk_config_from_broadcast(&c))
                         .unwrap_or_default();
-                    let out = proc.process_pcm16(&buf, &dsp_cfg);
-                    if stdin.write_all(&out).is_err() {
-                        break;
-                    }
-                    if let Ok(mut m) = meter_arc.write() {
-                        *m = proc.last_meter.clone();
+
+                    if !dsp_cfg.noise_removal_enabled && !dsp_cfg.room_echo_removal_enabled {
+                        // Bit-exact stereo passthrough when speaker effects are off
+                        if stdin.write_all(&buf).is_err() {
+                            break;
+                        }
+                        let _ = stdin.flush();
+                        let samples = pcm16_to_f32(&buf);
+                        let (rms_db, peak_db) = compute_rms_db(&samples);
+                        if let Ok(mut m) = meter_arc.write() {
+                            m.input_rms_db = rms_db;
+                            m.output_rms_db = rms_db;
+                            m.input_peak_db = peak_db;
+                            m.output_peak_db = peak_db;
+                            m.noise_reduction_db = 0.0;
+                            m.backend = "nnnoiseless".to_string();
+                        }
+                    } else {
+                        deinterleave_stereo_s16(&buf, &mut left_in, &mut right_in);
+                        let left_out = proc_l.process_pcm16(&left_in, &dsp_cfg);
+                        let right_out = proc_r.process_pcm16(&right_in, &dsp_cfg);
+                        interleave_stereo_s16(&left_out, &right_out, &mut stereo_out);
+                        if stdin.write_all(&stereo_out).is_err() {
+                            break;
+                        }
+                        if let Ok(mut m) = meter_arc.write() {
+                            *m = proc_l.last_meter.clone();
+                        }
                     }
                 }
             }
 
+            running.store(false, Ordering::SeqCst);
+            let _ = wd.join();
             let _ = rec.kill();
             let _ = rec.wait();
             let _ = play.kill();
             let _ = play.wait();
+            if let Ok(mut slot) = pids_arc.lock() {
+                slot.clear();
+            }
             running.store(false, Ordering::SeqCst);
         });
 
@@ -510,6 +715,9 @@ impl AudioEngine {
 
     pub fn stop_speakers(&self) {
         self.spk_running.store(false, Ordering::SeqCst);
+        if let Ok(slot) = self.spk_pids.lock() {
+            terminate_pids(&slot);
+        }
         if let Ok(mut slot) = self.spk_thread.lock() {
             if let Some(h) = slot.take() {
                 let _ = h.join();
@@ -585,10 +793,84 @@ impl AudioEngine {
         self.stop_microphone();
         self.stop_speakers();
     }
+
+    /// Graceful daemon shutdown: stop audio streams, restore physical defaults,
+    /// and unload Broadcast virtual PipeWire modules.
+    pub fn shutdown(&self) {
+        self.stop_all();
+        if let Ok(mut pw) = self.pw.lock() {
+            pw.cleanup_all();
+        }
+    }
 }
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
         self.stop_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_dev(name: &str, is_default: bool, is_virtual: bool) -> AudioDevice {
+        AudioDevice {
+            id: "1".to_string(),
+            name: name.to_string(),
+            description: name.to_string(),
+            kind: "speaker".to_string(),
+            sample_spec: "s32le 2ch 48000Hz".to_string(),
+            state: "IDLE".to_string(),
+            is_monitor: false,
+            is_virtual,
+            is_default,
+        }
+    }
+
+    #[test]
+    fn bridge_names_stereo_roundtrip_and_device_preference() {
+        // Internal pw-cat bridge streams must never trip the virtual-node anti-loop guard
+        for name in [
+            MIC_CAPTURE_NODE,
+            MIC_PLAYBACK_NODE,
+            SPK_CAPTURE_NODE,
+            SPK_PLAYBACK_NODE,
+        ] {
+            assert!(
+                !is_virtual_broadcast_node(name),
+                "bridge node '{name}' falsely classified as virtual"
+            );
+        }
+
+        // Prefer active default physical device, otherwise non-HDMI over unplugged HDMI
+        let devs = vec![
+            mk_dev("alsa_output.pci.HiFi__HDMI3__sink", false, false),
+            mk_dev("nv_broadcast_speakers", true, true),
+            mk_dev("alsa_output.pci.HiFi__Headphones__sink", false, false),
+        ];
+        assert_eq!(
+            pick_preferred_physical_device(&devs).unwrap().name,
+            "alsa_output.pci.HiFi__Headphones__sink"
+        );
+
+        let devs_def = vec![
+            mk_dev("alsa_output.pci.HiFi__HDMI3__sink", false, false),
+            mk_dev("alsa_output.pci.HiFi__Speaker__sink", false, false),
+            mk_dev("alsa_output.pci.HiFi__Headphones__sink", true, false),
+        ];
+        assert_eq!(
+            pick_preferred_physical_device(&devs_def).unwrap().name,
+            "alsa_output.pci.HiFi__Headphones__sink"
+        );
+
+        // Stereo s16 deinterleave -> interleave must be bit-exact
+        let orig: Vec<u8> = (0..64u8).collect();
+        let mut left = vec![0u8; 32];
+        let mut right = vec![0u8; 32];
+        let mut roundtrip = vec![0u8; 64];
+        deinterleave_stereo_s16(&orig, &mut left, &mut right);
+        interleave_stereo_s16(&left, &right, &mut roundtrip);
+        assert_eq!(roundtrip, orig);
     }
 }
