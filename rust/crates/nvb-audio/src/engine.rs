@@ -320,6 +320,46 @@ fn pick_preferred_physical_device(devs: &[AudioDevice]) -> Option<&AudioDevice> 
     devs.iter().find(|d| !d.is_virtual)
 }
 
+/// Smart physical microphone selector for `microphone.device == "auto"`:
+///   - Respects an explicit Bluetooth/USB default microphone when connected.
+///   - When 3.5mm wired headphones (`HiFi__Headphones`) are plugged in, prefers
+///     the 3.5mm headset microphone (`HiFi__Headset` / `HiFi__Mic2`).
+///   - When headphones are unplugged, stays on the built-in laptop digital mic (`HiFi__Mic1`).
+fn pick_preferred_physical_mic<'a>(
+    mics: &'a [AudioDevice],
+    spks: &[AudioDevice],
+) -> Option<&'a AudioDevice> {
+    // 1. If user's active default mic is an external Bluetooth or USB headset/mic, use it
+    if let Some(ext_def) = mics.iter().find(|d| {
+        d.is_default && !d.is_virtual && {
+            let low = d.name.to_ascii_lowercase();
+            low.contains("bluez") || low.contains("usb")
+        }
+    }) {
+        return Some(ext_def);
+    }
+
+    // 2. Auto-switch between 3.5mm headset mic (Mic2/Headset) and built-in laptop mic (Mic1)
+    let wired_hp_plugged = spks
+        .iter()
+        .any(|s| !s.is_virtual && s.name.contains("HiFi__Headphones"));
+    if wired_hp_plugged {
+        if let Some(hs) = mics
+            .iter()
+            .find(|d| !d.is_virtual && (d.name.contains("HiFi__Headset") || d.name.contains("HiFi__Mic2")))
+        {
+            return Some(hs);
+        }
+    } else if let Some(builtin) = mics
+        .iter()
+        .find(|d| !d.is_virtual && d.name.contains("HiFi__Mic1"))
+    {
+        return Some(builtin);
+    }
+
+    pick_preferred_physical_device(mics)
+}
+
 fn deinterleave_stereo_s16(interleaved: &[u8], left: &mut [u8], right: &mut [u8]) {
     for (i, frame) in interleaved.as_chunks::<4>().0.iter().enumerate() {
         let off = i * 2;
@@ -416,8 +456,8 @@ impl AudioEngine {
         if configured != "auto" && !configured.is_empty() {
             return PhysicalDevice::try_new(configured).map_err(|e| e.to_string());
         }
-        let (mics, _, _, _) = list_audio_devices(false, false);
-        let chosen = pick_preferred_physical_device(&mics)
+        let (mics, spks, _, _) = list_audio_devices(false, false);
+        let chosen = pick_preferred_physical_mic(&mics, &spks)
             .ok_or_else(|| "No physical microphone detected".to_string())?;
         PhysicalDevice::try_new(chosen.name.clone()).map_err(|e| e.to_string())
     }
@@ -483,12 +523,27 @@ impl AudioEngine {
             link_with_retry(&phys_name, MIC_CAPTURE_NODE);
             link_with_retry(MIC_PLAYBACK_NODE, VIRTUAL_MIC_SOURCE_NAME);
 
-            // Independent self-healing link watchdog so links recover even when pw-cat
-            // is suspended/blocked on `read_exact` (e.g. after laptop suspend or jack replug).
+            // Independent self-healing & headset hot-plug watchdog so links recover after
+            // suspend/resume and automatically switch Mic1 <-> Mic2 when headphones are plugged/unplugged.
             let wd_running = Arc::clone(&running);
-            let wd_phys = phys_name.clone();
+            let wd_cfg = Arc::clone(&cfg_arc);
+            let mut wd_phys = phys_name.clone();
             let wd = thread::spawn(move || {
                 while sleep_interruptible(&wd_running, Duration::from_secs(2)) {
+                    let is_auto = wd_cfg
+                        .read()
+                        .map(|c| c.microphone.device.is_empty() || c.microphone.device == "auto")
+                        .unwrap_or(true);
+                    if is_auto {
+                        let (mics, spks, _, _) = list_audio_devices(false, false);
+                        if let Some(pref) = pick_preferred_physical_mic(&mics, &spks) {
+                            if pref.name != wd_phys {
+                                PipeWireVirtualManager::unlink_nodes(&wd_phys, MIC_CAPTURE_NODE);
+                                wd_phys = pref.name.clone();
+                                let _ = PipeWireVirtualManager::link_nodes(&wd_phys, MIC_CAPTURE_NODE);
+                            }
+                        }
+                    }
                     let (_, raw_links, _) = run_cmd("pw-link", &["-l"]);
                     let links = parse_pw_links(&raw_links);
                     if !is_pw_link_active(&wd_phys, MIC_CAPTURE_NODE, &links) {
@@ -872,5 +927,21 @@ mod tests {
         deinterleave_stereo_s16(&orig, &mut left, &mut right);
         interleave_stereo_s16(&left, &right, &mut roundtrip);
         assert_eq!(roundtrip, orig);
+
+        // Smart mic auto-switching: built-in Mic1 when headphones unplugged, Mic2 when plugged
+        let mics = vec![
+            mk_dev("alsa_input.pci.HiFi__Mic2__source", false, false),
+            mk_dev("alsa_input.pci.HiFi__Mic1__source", true, false),
+        ];
+        let spks_unplugged = vec![mk_dev("alsa_output.pci.HiFi__Speaker__sink", true, false)];
+        let spks_plugged = vec![mk_dev("alsa_output.pci.HiFi__Headphones__sink", true, false)];
+        assert_eq!(
+            pick_preferred_physical_mic(&mics, &spks_unplugged).unwrap().name,
+            "alsa_input.pci.HiFi__Mic1__source"
+        );
+        assert_eq!(
+            pick_preferred_physical_mic(&mics, &spks_plugged).unwrap().name,
+            "alsa_input.pci.HiFi__Mic2__source"
+        );
     }
 }
