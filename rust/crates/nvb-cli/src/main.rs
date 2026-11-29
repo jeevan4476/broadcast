@@ -14,8 +14,9 @@ use clap::{Parser, Subcommand};
 use nvb_audio::{
     build_isolated_pw_cat_args, compute_rms_db, f32_to_pcm16, generate_sample_clip,
     is_pw_link_active, parse_pw_links, pcm16_to_f32, read_wav_mono16, write_wav_mono16,
-    AudioProcessConfig, AudioProcessor, FileProcessor, PhysicalDevice, PipeWireVirtualManager,
-    PwCatMode, RoutingError, DEFAULT_LATENCY_MS, RNNOISE_FRAME_SAMPLES, SAMPLE_RATE,
+    AudioBackend, AudioProcessConfig, AudioProcessor, FileProcessor, PhysicalDevice,
+    PipeWireVirtualManager, PwCatMode, RoutingError, DEFAULT_LATENCY_MS, RNNOISE_FRAME_SAMPLES,
+    SAMPLE_RATE,
 };
 use nvb_core::camera_state::CameraState;
 use nvb_core::config::{clamp_float, BroadcastConfig, INCOMPATIBLE_GROUPS};
@@ -163,10 +164,14 @@ enum BenchCmd {
         out_path: String,
         #[arg(long, default_value = "{}")]
         config: String,
+        #[arg(long, default_value = "nnnoiseless")]
+        backend: String,
     },
     AudioLoop {
         #[arg(long, default_value_t = 2000)]
         frames: usize,
+        #[arg(long, default_value = "nnnoiseless")]
+        backend: String,
     },
     Reliability,
 }
@@ -366,7 +371,12 @@ fn run_pcm_bench(frames: usize) -> Value {
     })
 }
 
-fn run_audio_file_bench(in_path: &str, out_path: &str, cfg_arg: &str) -> Result<Value, String> {
+fn run_audio_file_bench(
+    in_path: &str,
+    out_path: &str,
+    cfg_arg: &str,
+    backend: &str,
+) -> Result<Value, String> {
     let cfg_val: Value = if Path::new(cfg_arg).is_file() {
         let raw = fs::read_to_string(cfg_arg).map_err(|e| format!("failed reading config: {e}"))?;
         serde_json::from_str(&raw).map_err(|e| format!("invalid config json file: {e}"))?
@@ -377,7 +387,7 @@ fn run_audio_file_bench(in_path: &str, out_path: &str, cfg_arg: &str) -> Result<
 
     let (raw_pcm, sr) = read_wav_mono16(Path::new(in_path))
         .map_err(|e| format!("failed reading input WAV '{in_path}': {e}"))?;
-    let mut proc = AudioProcessor::new(sr);
+    let mut proc = AudioProcessor::with_backend(sr, AudioBackend::from_name(backend));
     let chunk_bytes = RNNOISE_FRAME_SAMPLES * 2;
     let mut out_pcm = Vec::with_capacity(raw_pcm.len());
 
@@ -400,7 +410,8 @@ fn run_audio_file_bench(in_path: &str, out_path: &str, cfg_arg: &str) -> Result<
     }))
 }
 
-fn run_audio_loop_bench(frames: usize) -> Value {
+fn run_audio_loop_bench(frames: usize, backend: &str) -> Value {
+    let audio_backend = AudioBackend::from_name(backend);
     let clip = generate_sample_clip("fan_echo", SAMPLE_RATE, 2.0);
     let frame_bytes = RNNOISE_FRAME_SAMPLES * 2;
     let ring: Vec<&[u8]> = clip.chunks_exact(frame_bytes).collect();
@@ -464,7 +475,7 @@ fn run_audio_loop_bench(frames: usize) -> Value {
     let mut backend_name = "nnnoiseless";
 
     for (wname, cfg) in &specs {
-        let mut proc = AudioProcessor::new(SAMPLE_RATE);
+        let mut proc = AudioProcessor::with_backend(SAMPLE_RATE, audio_backend);
         backend_name = proc.backend_name;
         for i in 0..20 {
             let chunk = ring[i % ring.len()];
@@ -886,8 +897,11 @@ fn main() -> ExitCode {
                     in_path,
                     out_path,
                     config,
-                } => run_audio_file_bench(&in_path, &out_path, &config),
-                BenchCmd::AudioLoop { frames } => Ok(run_audio_loop_bench(frames.max(1))),
+                    backend,
+                } => run_audio_file_bench(&in_path, &out_path, &config, &backend),
+                BenchCmd::AudioLoop { frames, backend } => {
+                    Ok(run_audio_loop_bench(frames.max(1), &backend))
+                }
                 BenchCmd::Reliability => Ok(run_reliability_checks()),
             };
             match res {
@@ -934,7 +948,7 @@ mod tests {
         assert_eq!(pcm["status"], "ok");
         assert_eq!(pcm["frames"], 20);
 
-        let aloop = run_audio_loop_bench(30);
+        let aloop = run_audio_loop_bench(30, "nnnoiseless");
         assert_eq!(aloop["status"], "ok");
         assert_eq!(aloop["backend"], "nnnoiseless");
         assert_eq!(aloop["workloads"]["noise_removal"]["frames"], 30);

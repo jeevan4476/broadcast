@@ -400,16 +400,17 @@ impl AppState {
             .map(|cam| cam.telemetry(&cfg))
             .unwrap_or_else(|_| CameraController::default().telemetry(&cfg));
 
+        let active_backend = self.audio.active_backend().to_string();
         TelemetrySnapshot {
             mic: AudioStreamTelemetry {
                 running: self.audio.mic_running(),
-                backend: "nnnoiseless".to_string(),
+                backend: active_backend.clone(),
                 is_default: mic_def,
                 meter: self.audio.mic_meter(),
             },
             speaker: AudioStreamTelemetry {
                 running: self.audio.speaker_running(),
-                backend: "nnnoiseless".to_string(),
+                backend: active_backend,
                 is_default: spk_def,
                 meter: self.audio.speaker_meter(),
             },
@@ -1101,9 +1102,62 @@ fn main() {
         let auth_token = args.token.unwrap_or_else(|| generate_hex_token(16));
         let state = AppState::new(cfg_path, auth_token.clone());
 
+        let autostart_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if args.autostart {
-            let _ = state.audio.start_microphone();
-            let _ = state.audio.start_speakers();
+            let (mic_ok, mic_msg) = state.audio.start_microphone();
+            if !mic_ok {
+                eprintln!("autostart mic deferred (will retry): {mic_msg}");
+            }
+            let (spk_ok, spk_msg) = state.audio.start_speakers();
+            if !spk_ok {
+                eprintln!("autostart speakers deferred (will retry): {spk_msg}");
+            }
+            if !mic_ok || !spk_ok {
+                // On desktop boot, nvb-daemon can start before WirePlumber finishes probing
+                // ALSA microphones/sinks. Retry in the background for up to 60s so virtual
+                // devices always appear in Discord and other apps without manual restarts.
+                let retry_state = Arc::clone(&state);
+                let retry_stop = Arc::clone(&autostart_stop);
+                tokio::spawn(async move {
+                    let mut mic_ready = mic_ok;
+                    let mut spk_ready = spk_ok;
+                    for _ in 0..30 {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        if retry_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        if !mic_ready && !retry_state.audio.mic_running() {
+                            let st_clone = Arc::clone(&retry_state);
+                            let (ok, msg) =
+                                tokio::task::spawn_blocking(move || st_clone.audio.start_microphone())
+                                    .await
+                                    .unwrap_or((false, String::new()));
+                            if ok {
+                                eprintln!("autostart mic recovered: {msg}");
+                                mic_ready = true;
+                            }
+                        } else {
+                            mic_ready = true;
+                        }
+                        if !spk_ready && !retry_state.audio.speaker_running() {
+                            let st_clone = Arc::clone(&retry_state);
+                            let (ok, msg) =
+                                tokio::task::spawn_blocking(move || st_clone.audio.start_speakers())
+                                    .await
+                                    .unwrap_or((false, String::new()));
+                            if ok {
+                                eprintln!("autostart speakers recovered: {msg}");
+                                spk_ready = true;
+                            }
+                        } else {
+                            spk_ready = true;
+                        }
+                        if mic_ready && spk_ready {
+                            break;
+                        }
+                    }
+                });
+            }
             let cfg = state.config.read().map(|c| c.clone()).unwrap_or_default();
             if let Ok(mut cam) = state.camera.lock() {
                 cam.start_standby(&cfg);
@@ -1153,6 +1207,7 @@ fn main() {
             .with_graceful_shutdown(shutdown_signal())
             .await;
 
+        autostart_stop.store(true, std::sync::atomic::Ordering::SeqCst);
         state.files.cancel();
         state.audio.shutdown();
         if let Ok(mut cam) = state.camera.lock() {

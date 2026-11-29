@@ -18,9 +18,9 @@ use serde_json::{json, Value};
 use crate::{
     build_isolated_pw_cat_args, compute_rms_db, compute_waveform_peaks, generate_sample_clip,
     is_pw_link_active, is_virtual_broadcast_node, parse_pw_links, pcm16_to_f32,
-    select_port_pairs, write_wav_mono16, AudioMeterReading, AudioProcessConfig, AudioProcessor,
-    PhysicalDevice, PwCatMode, DEFAULT_LATENCY_MS, RNNOISE_FRAME_SAMPLES, SAMPLE_RATE,
-    VIRTUAL_MIC_SINK_NAME, VIRTUAL_MIC_SOURCE_NAME, VIRTUAL_SPEAKER_SINK_NAME,
+    select_port_pairs, write_wav_mono16, AudioBackend, AudioMeterReading, AudioProcessConfig,
+    AudioProcessor, PhysicalDevice, PwCatMode, DEFAULT_LATENCY_MS, RNNOISE_FRAME_SAMPLES,
+    SAMPLE_RATE, VIRTUAL_MIC_SINK_NAME, VIRTUAL_MIC_SOURCE_NAME, VIRTUAL_SPEAKER_SINK_NAME,
 };
 
 const MIC_CAPTURE_NODE: &str = "nvb_mic_cap";
@@ -427,10 +427,17 @@ impl AudioEngine {
         self.spk_running.load(Ordering::Relaxed)
     }
 
+    pub fn active_backend(&self) -> &'static str {
+        self.config
+            .read()
+            .map(|c| AudioBackend::from_config_str(&c.audio_backend).as_str())
+            .unwrap_or("deepfilternet3")
+    }
+
     pub fn mic_meter(&self) -> AudioMeterReading {
         if !self.mic_running() {
             return AudioMeterReading {
-                backend: "nnnoiseless".to_string(),
+                backend: self.active_backend().to_string(),
                 ..AudioMeterReading::default()
             };
         }
@@ -440,7 +447,7 @@ impl AudioEngine {
     pub fn speaker_meter(&self) -> AudioMeterReading {
         if !self.speaker_running() {
             return AudioMeterReading {
-                backend: "nnnoiseless".to_string(),
+                backend: self.active_backend().to_string(),
                 ..AudioMeterReading::default()
             };
         }
@@ -491,6 +498,12 @@ impl AudioEngine {
             }
         }
 
+        let backend = self
+            .config
+            .read()
+            .map(|c| AudioBackend::from_config_str(&c.audio_backend))
+            .unwrap_or(AudioBackend::DeepFilterNet);
+        let backend_label = backend.as_str();
         let running = Arc::clone(&self.mic_running);
         let cfg_arc = Arc::clone(&self.config);
         let meter_arc = Arc::clone(&self.mic_meter);
@@ -499,7 +512,8 @@ impl AudioEngine {
         running.store(true, Ordering::SeqCst);
 
         let handle = thread::spawn(move || {
-            let mut proc = AudioProcessor::new(SAMPLE_RATE);
+            let mut active_backend = backend;
+            let mut proc = AudioProcessor::with_backend(SAMPLE_RATE, active_backend);
             let mut rec = match spawn_pw_cat(PwCatMode::Record, MIC_CAPTURE_NODE, 1) {
                 Ok(c) => c,
                 Err(_) => {
@@ -569,10 +583,19 @@ impl AudioEngine {
                     if stdout.read_exact(&mut buf).is_err() {
                         break;
                     }
-                    let dsp_cfg = cfg_arc
+                    let (dsp_cfg, want_backend) = cfg_arc
                         .read()
-                        .map(|c| mic_config_from_broadcast(&c))
-                        .unwrap_or_default();
+                        .map(|c| {
+                            (
+                                mic_config_from_broadcast(&c),
+                                AudioBackend::from_config_str(&c.audio_backend),
+                            )
+                        })
+                        .unwrap_or_else(|_| (AudioProcessConfig::default(), active_backend));
+                    if want_backend != active_backend {
+                        active_backend = want_backend;
+                        proc = AudioProcessor::with_backend(SAMPLE_RATE, active_backend);
+                    }
                     let out = proc.process_pcm16(&buf, &dsp_cfg);
                     if stdin.write_all(&out).is_err() {
                         break;
@@ -601,7 +624,10 @@ impl AudioEngine {
         }
         (
             true,
-            format!("Started virtual microphone from {} (nnnoiseless)", phys.as_str()),
+            format!(
+                "Started virtual microphone from {} ({backend_label})",
+                phys.as_str()
+            ),
         )
     }
 
@@ -631,6 +657,12 @@ impl AudioEngine {
             }
         }
 
+        let spk_backend = self
+            .config
+            .read()
+            .map(|c| AudioBackend::from_config_str(&c.audio_backend))
+            .unwrap_or(AudioBackend::DeepFilterNet);
+        let spk_backend_label = spk_backend.as_str();
         let running = Arc::clone(&self.spk_running);
         let cfg_arc = Arc::clone(&self.config);
         let meter_arc = Arc::clone(&self.spk_meter);
@@ -639,8 +671,10 @@ impl AudioEngine {
         running.store(true, Ordering::SeqCst);
 
         let handle = thread::spawn(move || {
-            let mut proc_l = AudioProcessor::new(SAMPLE_RATE);
-            let mut proc_r = AudioProcessor::new(SAMPLE_RATE);
+            // Lazy-allocate stereo neural processors ONLY when speaker effects are actually enabled
+            // so bit-exact stereo passthrough uses 0 MB of extra neural memory.
+            let mut active_backend = spk_backend;
+            let mut proc_pair: Option<(AudioProcessor, AudioProcessor)> = None;
             let mut rec = match spawn_pw_cat(PwCatMode::Record, SPK_CAPTURE_NODE, 2) {
                 Ok(c) => c,
                 Err(_) => {
@@ -711,12 +745,21 @@ impl AudioEngine {
                     if stdout.read_exact(&mut buf).is_err() {
                         break;
                     }
-                    let dsp_cfg = cfg_arc
+                    let (dsp_cfg, want_backend) = cfg_arc
                         .read()
-                        .map(|c| spk_config_from_broadcast(&c))
-                        .unwrap_or_default();
+                        .map(|c| {
+                            (
+                                spk_config_from_broadcast(&c),
+                                AudioBackend::from_config_str(&c.audio_backend),
+                            )
+                        })
+                        .unwrap_or_else(|_| (AudioProcessConfig::default(), active_backend));
 
                     if !dsp_cfg.noise_removal_enabled && !dsp_cfg.room_echo_removal_enabled {
+                        // Release neural models when speaker effects are off (0 MB extra RAM)
+                        if proc_pair.is_some() {
+                            proc_pair = None;
+                        }
                         // Bit-exact stereo passthrough when speaker effects are off
                         if stdin.write_all(&buf).is_err() {
                             break;
@@ -730,18 +773,28 @@ impl AudioEngine {
                             m.input_peak_db = peak_db;
                             m.output_peak_db = peak_db;
                             m.noise_reduction_db = 0.0;
-                            m.backend = "nnnoiseless".to_string();
+                            m.backend = want_backend.as_str().to_string();
                         }
                     } else {
-                        deinterleave_stereo_s16(&buf, &mut left_in, &mut right_in);
-                        let left_out = proc_l.process_pcm16(&left_in, &dsp_cfg);
-                        let right_out = proc_r.process_pcm16(&right_in, &dsp_cfg);
-                        interleave_stereo_s16(&left_out, &right_out, &mut stereo_out);
-                        if stdin.write_all(&stereo_out).is_err() {
-                            break;
+                        if proc_pair.is_none() || want_backend != active_backend {
+                            active_backend = want_backend;
+                            proc_pair = Some((
+                                AudioProcessor::with_backend(SAMPLE_RATE, active_backend),
+                                AudioProcessor::with_backend(SAMPLE_RATE, active_backend),
+                            ));
                         }
-                        if let Ok(mut m) = meter_arc.write() {
-                            *m = proc_l.last_meter.clone();
+                        if let Some((proc_l, proc_r)) = proc_pair.as_mut() {
+                            deinterleave_stereo_s16(&buf, &mut left_in, &mut right_in);
+                            let left_out = proc_l.process_pcm16(&left_in, &dsp_cfg);
+                            let right_out = proc_r.process_pcm16(&right_in, &dsp_cfg);
+                            interleave_stereo_s16(&left_out, &right_out, &mut stereo_out);
+                            if stdin.write_all(&stereo_out).is_err() {
+                                break;
+                            }
+                            let _ = stdin.flush();
+                            if let Ok(mut m) = meter_arc.write() {
+                                *m = proc_l.last_meter.clone();
+                            }
                         }
                     }
                 }
@@ -764,7 +817,10 @@ impl AudioEngine {
         }
         (
             true,
-            format!("Started virtual speakers -> {} (nnnoiseless)", phys.as_str()),
+            format!(
+                "Started virtual speakers -> {} ({spk_backend_label})",
+                phys.as_str()
+            ),
         )
     }
 
@@ -782,12 +838,17 @@ impl AudioEngine {
 
     pub fn build_speaker_sample(&self, kind: &str) -> Result<Value, String> {
         let raw = generate_sample_clip(kind, SAMPLE_RATE, 3.0);
-        let dsp_cfg = self
+        let (dsp_cfg, backend) = self
             .config
             .read()
-            .map(|c| spk_config_from_broadcast(&c))
-            .unwrap_or_default();
-        let mut proc = AudioProcessor::new(SAMPLE_RATE);
+            .map(|c| {
+                (
+                    spk_config_from_broadcast(&c),
+                    AudioBackend::from_config_str(&c.audio_backend),
+                )
+            })
+            .unwrap_or_else(|_| (AudioProcessConfig::default(), AudioBackend::DeepFilterNet));
+        let mut proc = AudioProcessor::with_backend(SAMPLE_RATE, backend);
         let mut processed = Vec::with_capacity(raw.len());
         for chunk in raw.chunks(RNNOISE_FRAME_SAMPLES * 2) {
             processed.extend_from_slice(&proc.process_pcm16(chunk, &dsp_cfg));

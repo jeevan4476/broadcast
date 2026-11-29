@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+deep-filter-rt.workspace = true
+ndarray.workspace = true
 nnnoiseless.workspace = true
 nvb-core.workspace = true
 realfft.workspace = true

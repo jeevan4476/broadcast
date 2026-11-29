@@ -521,6 +521,7 @@ pub fn probe_capabilities() -> Value {
     };
 
     let mut rust_pkgs: BTreeMap<&str, bool> = BTreeMap::new();
+    rust_pkgs.insert("deep_filter_rt", true);
     rust_pkgs.insert("nnnoiseless", true);
     rust_pkgs.insert("realfft", true);
 
@@ -542,7 +543,7 @@ pub fn probe_capabilities() -> Value {
         "python_packages": rust_pkgs,
         "onnx_providers": if gpu.available { vec!["CUDAExecutionProvider", "CPUExecutionProvider"] } else { vec!["CPUExecutionProvider"] },
         "models": models,
-        "recommended_audio_backend": "nnnoiseless",
+        "recommended_audio_backend": "deepfilternet",
         "recommended_segmentation_backend": rec_seg,
         "engine": "rust",
     })

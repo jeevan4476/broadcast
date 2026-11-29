@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 pub use dsp::{
     build_ffmpeg_audio_filter, compute_waveform_peaks, generate_sample_clip, read_wav_mono16,
-    write_wav_mono16, AudioProcessConfig, AudioProcessor,
+    write_wav_mono16, AudioBackend, AudioProcessConfig, AudioProcessor,
 };
 pub use engine::{AudioEngine, PipeWireVirtualManager};
 pub use file_processor::{

@@ -17,6 +17,8 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
+use deep_filter_rt::tract::{DfParams, DfTract, RuntimeParams};
+use ndarray::Array2;
 use nnnoiseless::DenoiseState;
 use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
@@ -28,6 +30,56 @@ use crate::{compute_rms_db, f32_to_pcm16, pcm16_to_f32, AudioMeterReading, RNNOI
 const STFT_FRAME_SIZE: usize = 512;
 const STFT_HOP_SIZE: usize = STFT_FRAME_SIZE / 2;
 const STFT_BINS: usize = STFT_FRAME_SIZE / 2 + 1;
+
+/// Selectable neural / DSP audio denoiser backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioBackend {
+    /// Pure-Rust RNNoise GRU (`nnnoiseless`, 10 ms latency, ultra-low CPU/RAM).
+    #[default]
+    Nnnoiseless,
+    /// Pure-Rust DeepFilterNet3 (`deep-filter-rt` via `tract`, 30 ms latency).
+    DeepFilterNet,
+    /// DeepFilterNet3 with DFN3's official post-filter (`pf_beta = 0.02`).
+    DeepFilterNetPostFilter,
+    /// Pure-STFT spectral Wiener fallback (no neural denoiser).
+    Dsp,
+}
+
+impl AudioBackend {
+    /// Parse an explicit CLI/benchmark backend selector (defaults to `Nnnoiseless` for benchmark parity).
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "deepfilternet" | "deepfilternet3" | "dfn3" | "deep_filter" => Self::DeepFilterNet,
+            "deepfilternet_pf" | "dfn3_pf" | "deepfilternet3_pf" => Self::DeepFilterNetPostFilter,
+            "dsp" | "wiener" => Self::Dsp,
+            _ => Self::Nnnoiseless,
+        }
+    }
+
+    /// Resolve runtime `BroadcastConfig.audio_backend` (where `"auto"` selects DeepFilterNet3).
+    pub fn from_config_str(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "deepfilternet" | "deepfilternet3" | "dfn3" | "deep_filter" => {
+                Self::DeepFilterNet
+            }
+            "deepfilternet_pf" | "dfn3_pf" | "deepfilternet3_pf" => Self::DeepFilterNetPostFilter,
+            "pyrnnoise" | "nnnoiseless" | "rnnoise" | "rnnoise_ladspa" | "webrtc_aec" => {
+                Self::Nnnoiseless
+            }
+            "dsp" | "wiener" | "ffmpeg_afftdn" => Self::Dsp,
+            _ => Self::DeepFilterNet,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nnnoiseless => "nnnoiseless",
+            Self::DeepFilterNet => "deepfilternet3",
+            Self::DeepFilterNetPostFilter => "deepfilternet3_pf",
+            Self::Dsp => "dsp",
+        }
+    }
+}
 
 /// Flat configuration snapshot consumed by [`AudioProcessor::process_pcm16`] and
 /// [`AudioProcessor::process_samples`]. Can be built directly or parsed from
@@ -262,7 +314,7 @@ impl StudioVoiceEq {
     }
 }
 
-/// Real-time streaming neural audio processor (`nnnoiseless` RNNoise + `realfft` STFT DSP).
+/// Real-time streaming neural audio processor (`nnnoiseless` RNNoise / `deep-filter-rt` DFN3 + `realfft` STFT DSP).
 pub struct AudioProcessor {
     pub sample_rate: u32,
     pub backend_name: &'static str,
@@ -270,6 +322,12 @@ pub struct AudioProcessor {
 
     // Neural RNNoise state & ring buffers (pre-allocated)
     rnnoise: Option<Box<DenoiseState<'static>>>,
+    // Neural DeepFilterNet3 state (pure-Rust tract, lazily allocated only when selected)
+    dfnet: Option<Box<DfTract>>,
+    df_post_filter: bool,
+    df_in: Array2<f32>,
+    df_out: Array2<f32>,
+    df_last_atten_lim: f32,
     rn_in_buf: VecDeque<f32>,
     rn_out_buf: VecDeque<f32>,
     rn_frame_in: [f32; RNNOISE_FRAME_SAMPLES],
@@ -305,8 +363,13 @@ pub struct AudioProcessor {
 }
 
 impl AudioProcessor {
-    /// Create a new streaming processor. Enables pure-Rust `nnnoiseless` RNNoise at 48 kHz.
+    /// Create a new streaming processor using the default pure-Rust `nnnoiseless` RNNoise backend at 48 kHz.
     pub fn new(sample_rate: u32) -> Self {
+        Self::with_backend(sample_rate, AudioBackend::Nnnoiseless)
+    }
+
+    /// Create a new streaming processor with an explicitly selected neural/DSP backend.
+    pub fn with_backend(sample_rate: u32, backend: AudioBackend) -> Self {
         let mut planner = RealFftPlanner::<f32>::new();
         let r2c = planner.plan_fft_forward(STFT_FRAME_SIZE);
         let c2r = planner.plan_fft_inverse(STFT_FRAME_SIZE);
@@ -324,10 +387,25 @@ impl AudioProcessor {
             *slot = h.sqrt() as f32;
         }
 
-        let (rnnoise, backend_name) = if sample_rate == SAMPLE_RATE {
-            (Some(DenoiseState::new()), "nnnoiseless")
+        let mut df_post_filter = false;
+        let (rnnoise, dfnet, backend_name) = if sample_rate == SAMPLE_RATE {
+            match backend {
+                AudioBackend::DeepFilterNet | AudioBackend::DeepFilterNetPostFilter => {
+                    df_post_filter = matches!(backend, AudioBackend::DeepFilterNetPostFilter);
+                    let mut rp = RuntimeParams::default_with_ch(1);
+                    if df_post_filter {
+                        rp = rp.with_post_filter(0.02);
+                    }
+                    match DfTract::new(DfParams::default(), &rp) {
+                        Ok(df) => (None, Some(Box::new(df)), backend.as_str()),
+                        Err(_) => (Some(DenoiseState::new()), None, "nnnoiseless"),
+                    }
+                }
+                AudioBackend::Nnnoiseless => (Some(DenoiseState::new()), None, "nnnoiseless"),
+                AudioBackend::Dsp => (None, None, "dsp"),
+            }
         } else {
-            (None, "dsp")
+            (None, None, "dsp")
         };
 
         let mut stft_in_buf = VecDeque::with_capacity(STFT_FRAME_SIZE * 4);
@@ -345,6 +423,11 @@ impl AudioProcessor {
                 ..AudioMeterReading::default()
             },
             rnnoise,
+            dfnet,
+            df_post_filter,
+            df_in: Array2::zeros((1, RNNOISE_FRAME_SAMPLES)),
+            df_out: Array2::zeros((1, RNNOISE_FRAME_SAMPLES)),
+            df_last_atten_lim: -1.0,
             rn_in_buf: VecDeque::with_capacity(RNNOISE_FRAME_SAMPLES * 4),
             rn_out_buf: VecDeque::with_capacity(RNNOISE_FRAME_SAMPLES * 4),
             rn_frame_in: [0.0; RNNOISE_FRAME_SAMPLES],
@@ -379,6 +462,16 @@ impl AudioProcessor {
     pub fn reset(&mut self) {
         if self.rnnoise.is_some() {
             self.rnnoise = Some(DenoiseState::new());
+        }
+        if self.dfnet.is_some() {
+            let mut rp = RuntimeParams::default_with_ch(1);
+            if self.df_post_filter {
+                rp = rp.with_post_filter(0.02);
+            }
+            if let Ok(df) = DfTract::new(DfParams::default(), &rp) {
+                self.dfnet = Some(Box::new(df));
+            }
+            self.df_last_atten_lim = -1.0;
         }
         self.rn_in_buf.clear();
         self.rn_out_buf.clear();
@@ -454,9 +547,15 @@ impl AudioProcessor {
             self.highpass.process_in_place(work, cutoff, self.sample_rate);
         }
 
-        // 2. Neural Noise Removal (pure-Rust RNNoise) + optional STFT Room Echo Removal
+        // 2. Neural Noise Removal (DeepFilterNet3 or RNNoise) + optional STFT Room Echo Removal
+        let has_neural = self.dfnet.is_some() || self.rnnoise.is_some();
         let speech_prob: f64;
-        if nr_on && self.rnnoise.is_some() {
+        if nr_on && self.dfnet.is_some() {
+            speech_prob = self.run_deepfilternet_in_place(work, nr_strength);
+            if echo_on {
+                self.process_spectral_in_place(work, false, 0.0, true, echo_strength);
+            }
+        } else if nr_on && self.rnnoise.is_some() {
             speech_prob = self.run_rnnoise_in_place(work, nr_strength);
             if echo_on {
                 self.process_spectral_in_place(work, false, 0.0, true, echo_strength);
@@ -480,7 +579,7 @@ impl AudioProcessor {
         if cfg.noise_gate_enabled {
             let gate_thresh_db = cfg.noise_gate_db;
             let (chunk_rms_db, _) = compute_rms_db(work);
-            gate_open = if self.rnnoise.is_some() && nr_on {
+            gate_open = if has_neural && nr_on {
                 self.vad_hold_frames > 0 || chunk_rms_db >= gate_thresh_db + 6.0
             } else {
                 chunk_rms_db >= gate_thresh_db
@@ -497,11 +596,12 @@ impl AudioProcessor {
             }
         }
 
-        // 5. Speech-gated Voice Auto-Gain (per-sample smooth ramp, never amplifies room noise)
+        // 5. Speech-gated Voice Auto-Gain (per-sample smooth ramp, peak-headroom guarded so strong
+        //    mics never slam into the soft-knee limiter while quiet mics still boost cleanly)
         if cfg.auto_gain_enabled || sv_on {
             let target_db = cfg.auto_gain_target_db;
-            let (chunk_rms_db, _) = compute_rms_db(work);
-            let is_speech = if self.rnnoise.is_some() && nr_on {
+            let (chunk_rms_db, chunk_peak_db) = compute_rms_db(work);
+            let is_speech = if has_neural && nr_on {
                 self.vad_hold_frames > 0 && chunk_rms_db > -40.0
             } else {
                 chunk_rms_db > -34.0
@@ -509,8 +609,15 @@ impl AudioProcessor {
             let prev_agc = self.agc_gain;
             if is_speech {
                 let desired_db = (target_db - chunk_rms_db).clamp(-6.0, 12.0);
-                let desired_lin = 10.0_f64.powf(desired_db / 20.0);
-                self.agc_gain = 0.85 * prev_agc + 0.15 * desired_lin;
+                let chunk_peak_lin = 10.0_f64.powf(chunk_peak_db / 20.0).max(1e-4);
+                let max_safe_gain = (0.72 / chunk_peak_lin).clamp(0.5, 4.0);
+                let desired_lin = 10.0_f64.powf(desired_db / 20.0).min(max_safe_gain);
+                if desired_lin < prev_agc {
+                    // Fast downward attack + hard headroom cap prevents plosives from hitting limiter
+                    self.agc_gain = (0.35 * prev_agc + 0.65 * desired_lin).min(max_safe_gain);
+                } else {
+                    self.agc_gain = 0.88 * prev_agc + 0.12 * desired_lin;
+                }
             } else {
                 self.agc_gain = 0.96 * prev_agc + 0.04 * 1.0;
             }
@@ -538,6 +645,103 @@ impl AudioProcessor {
             gate_open,
             backend: self.backend_name.to_string(),
         };
+    }
+
+    fn run_deepfilternet_in_place(&mut self, work: &mut [f32], strength: f64) -> f64 {
+        let Some(df) = self.dfnet.as_mut() else {
+            return 0.0;
+        };
+
+        // Map strength (0.0..1.0) onto DFN3's native attenuation limit (dB).
+        // >= 0.99 => 100 dB (unlimited full suppression), <= 0.01 => 0 dB (bypass w/ constant delay).
+        let s = strength.clamp(0.0, 1.0);
+        let atten_db = if s >= 0.99 {
+            100.0_f32
+        } else if s <= 0.01 {
+            0.0_f32
+        } else {
+            (6.0 + 54.0 * s.powf(1.5)) as f32
+        };
+        if (atten_db - self.df_last_atten_lim).abs() > 0.1 {
+            df.set_atten_lim(atten_db);
+            self.df_last_atten_lim = atten_db;
+        }
+
+        // Fast zero-allocation path when input is exactly 1 frame (480 samples) and queues are empty
+        if work.len() == RNNOISE_FRAME_SAMPLES
+            && self.rn_in_buf.is_empty()
+            && self.rn_out_buf.is_empty()
+        {
+            if let Some(in_slice) = self.df_in.as_slice_mut() {
+                in_slice.copy_from_slice(work);
+            }
+            let lsnr = df
+                .process(self.df_in.view(), self.df_out.view_mut())
+                .unwrap_or(-15.0);
+            if let Some(out_slice) = self.df_out.as_slice() {
+                for (w, &den) in work.iter_mut().zip(out_slice.iter()) {
+                    *w = den.clamp(-1.0, 1.0);
+                }
+            }
+            let p = ((f64::from(lsnr) + 8.0) / 20.0).clamp(0.0, 1.0);
+            self.last_speech_prob = p;
+            if p > 0.35 {
+                self.vad_hold_frames = 14;
+            } else if self.vad_hold_frames > 0 {
+                self.vad_hold_frames -= 1;
+            }
+            return p;
+        }
+
+        // General arbitrary chunk length path
+        self.rn_in_buf.extend(work.iter().copied());
+        let mut prob_sum = 0.0_f64;
+        let mut prob_cnt = 0u32;
+
+        while self.rn_in_buf.len() >= RNNOISE_FRAME_SAMPLES {
+            if let Some(in_slice) = self.df_in.as_slice_mut() {
+                for slot in in_slice.iter_mut() {
+                    *slot = self.rn_in_buf.pop_front().unwrap_or(0.0);
+                }
+            }
+            let lsnr = df
+                .process(self.df_in.view(), self.df_out.view_mut())
+                .unwrap_or(-15.0);
+            let p = ((f64::from(lsnr) + 8.0) / 20.0).clamp(0.0, 1.0);
+            prob_sum += p;
+            prob_cnt += 1;
+            if p > 0.35 {
+                self.vad_hold_frames = 14;
+            } else if self.vad_hold_frames > 0 {
+                self.vad_hold_frames -= 1;
+            }
+            if let Some(out_slice) = self.df_out.as_slice() {
+                for &den in out_slice {
+                    self.rn_out_buf.push_back(den.clamp(-1.0, 1.0));
+                }
+            }
+        }
+
+        if prob_cnt > 0 {
+            self.last_speech_prob = prob_sum / f64::from(prob_cnt);
+        }
+
+        let n = work.len();
+        if self.rn_out_buf.len() >= n {
+            for w in work.iter_mut() {
+                *w = self.rn_out_buf.pop_front().unwrap_or(0.0);
+            }
+        } else if !self.rn_out_buf.is_empty() {
+            let pad = n - self.rn_out_buf.len();
+            for (i, w) in work.iter_mut().enumerate() {
+                *w = if i < pad {
+                    0.0
+                } else {
+                    self.rn_out_buf.pop_front().unwrap_or(0.0)
+                };
+            }
+        }
+        self.last_speech_prob
     }
 
     fn run_rnnoise_in_place(&mut self, work: &mut [f32], strength: f64) -> f64 {
@@ -1187,6 +1391,77 @@ mod tests {
         assert!(
             corr > 0.90,
             "dry/wet blend not phase-aligned (comb filtering): corr={corr:.3}"
+        );
+    }
+
+    #[test]
+    fn deepfilternet3_suppresses_pure_noise_and_agc_preserves_headroom() {
+        let mut proc = AudioProcessor::with_backend(SAMPLE_RATE, AudioBackend::DeepFilterNet);
+        assert_eq!(proc.backend_name, "deepfilternet3");
+
+        // 1. Pure noise must be heavily attenuated without AGC pumping
+        let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut raw_samples = Vec::with_capacity(SAMPLE_RATE as usize);
+        for _ in 0..(SAMPLE_RATE as usize) {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((rng >> 33) as f64) / (u32::MAX as f64) - 0.5;
+            raw_samples.push((u * 0.12) as f32);
+        }
+        let raw_pcm = f32_to_pcm16(&raw_samples);
+        let (in_rms, _) = compute_rms_db(&raw_samples);
+
+        let cfg = AudioProcessConfig {
+            highpass_enabled: true,
+            highpass_hz: 85.0,
+            noise_removal_enabled: true,
+            noise_removal_strength: 1.0,
+            room_echo_removal_enabled: false,
+            room_echo_removal_strength: 0.0,
+            studio_voice_enabled: false,
+            studio_voice_profile: "default".to_string(),
+            noise_gate_enabled: false,
+            noise_gate_db: -46.0,
+            auto_gain_enabled: true,
+            auto_gain_target_db: -16.0,
+        };
+        let mut out_pcm = Vec::with_capacity(raw_pcm.len());
+        for chunk in raw_pcm.chunks(RNNOISE_FRAME_SAMPLES * 2) {
+            out_pcm.extend_from_slice(&proc.process_pcm16(chunk, &cfg));
+        }
+        let out_samples = pcm16_to_f32(&out_pcm);
+        let (out_rms, _) = compute_rms_db(&out_samples[2400..]);
+        assert!(
+            out_rms < in_rms - 18.0,
+            "expected DFN3 to attenuate pure noise by >18 dB (in={in_rms:.1} dB, out={out_rms:.1} dB)"
+        );
+
+        // 2. AGC peak headroom guard keeps loud speech-like peaks below -1.5 dBFS (no limiter clipping)
+        let mut agc_proc = AudioProcessor::with_backend(SAMPLE_RATE, AudioBackend::Dsp);
+        let agc_cfg = AudioProcessConfig {
+            highpass_enabled: false,
+            noise_removal_enabled: false,
+            room_echo_removal_enabled: false,
+            studio_voice_enabled: false,
+            noise_gate_enabled: false,
+            auto_gain_enabled: true,
+            auto_gain_target_db: -12.0,
+            ..AudioProcessConfig::default()
+        };
+        let mut loud = vec![0.0_f32; RNNOISE_FRAME_SAMPLES];
+        for (i, slot) in loud.iter_mut().enumerate() {
+            // Spiky speech-like waveform: low RMS (~-20 dB) with strong -4.4 dBFS peaks (0.60)
+            let env = if i % 60 < 8 { 0.60 } else { 0.05 };
+            *slot = (env * (2.0 * PI * 300.0 * i as f64 / f64::from(SAMPLE_RATE)).sin()) as f32;
+        }
+        let mut max_peak_db = -90.0_f64;
+        for _ in 0..30 {
+            let out = agc_proc.process_samples(&loud, &agc_cfg);
+            let (_, pk) = compute_rms_db(&out);
+            max_peak_db = max_peak_db.max(pk);
+        }
+        assert!(
+            max_peak_db < -1.5,
+            "AGC headroom guard failed: peak clipped to {max_peak_db:.2} dBFS"
         );
     }
 }

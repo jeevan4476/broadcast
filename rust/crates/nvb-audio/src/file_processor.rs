@@ -25,7 +25,9 @@ use nvb_core::config::BroadcastConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{write_wav_mono16, AudioProcessConfig, AudioProcessor, SAMPLE_RATE};
+use crate::{
+    write_wav_mono16, AudioBackend, AudioProcessConfig, AudioProcessor, SAMPLE_RATE,
+};
 
 pub const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "m4a", "aac", "flac", "ogg", "opus"];
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "avi"];
@@ -475,7 +477,8 @@ impl FileProcessor {
 
         let mic_val = serde_json::to_value(&cfg.microphone).unwrap_or(Value::Null);
         let dsp_cfg = AudioProcessConfig::from_json_value(&mic_val);
-        let mut dsp = AudioProcessor::new(SAMPLE_RATE);
+        let backend = AudioBackend::from_config_str(&cfg.audio_backend);
+        let mut dsp = AudioProcessor::with_backend(SAMPLE_RATE, backend);
 
         let total = raw.len();
         let step = 480 * 2 * 10; // 100 ms blocks (4800 mono s16le samples)
@@ -509,8 +512,9 @@ impl FileProcessor {
         let td = TempDirGuard::new("nvb-audio-")?;
         let clean_wav = td.path().join("clean.wav");
 
+        let backend_label = AudioBackend::from_config_str(&cfg.audio_backend).as_str();
         self.update_state(|s| {
-            s.message = "Cleaning audio with pure-Rust neural RNNoise...".to_string();
+            s.message = format!("Cleaning audio with pure-Rust neural {backend_label}...");
         });
         let ok = self.denoise_pcm_file(cfg, src, &clean_wav, 0.0, 90.0)?;
         if self.cancel_flag.load(Ordering::SeqCst) {

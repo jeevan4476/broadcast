@@ -40,7 +40,7 @@ pub fn run_doctor() -> Value {
         checks.push(json!({
             "name": "pipewire_audio",
             "status": "ok",
-            "detail": format!("PipeWire {pw_ver} ready (pure-Rust nnnoiseless RNNoise active)"),
+            "detail": format!("PipeWire {pw_ver} ready (pure-Rust DeepFilterNet3 + RNNoise active)"),
         }));
     } else {
         checks.push(json!({
@@ -108,7 +108,7 @@ pub fn run_doctor() -> Value {
         "name": "neural_ai_runtime",
         "status": "ok",
         "detail": format!(
-            "audio: nnnoiseless (pure Rust), segmentation: {}",
+            "audio: deepfilternet3 (pure Rust, nnnoiseless fallback), segmentation: {}",
             caps["recommended_segmentation_backend"].as_str().unwrap_or("fast_portrait")
         ),
     }));
