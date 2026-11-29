@@ -78,6 +78,72 @@ pub enum PwCatMode {
     Playback,
 }
 
+/// Build a `parec` argument vector targeting a specific Pulse/PipeWire source in 32-bit float.
+///
+/// Pins `node.dont-reconnect=true` and `target.object=<device>` so WirePlumber cannot move the
+/// capture stream onto a newly-selected virtual default source (preventing feedback loops).
+pub fn build_pulse_record_args(
+    device: &str,
+    stream_name: &str,
+    rate: u32,
+    channels: u32,
+    latency_ms: u32,
+) -> Vec<String> {
+    let mut args = vec![
+        "parec".to_string(),
+        "--raw".to_string(),
+        format!("--device={device}"),
+        format!("--rate={rate}"),
+        "--format=float32le".to_string(),
+        format!("--channels={channels}"),
+        format!("--latency-msec={latency_ms}"),
+        "--process-time-msec=10".to_string(),
+        format!("--client-name={stream_name}"),
+        format!("--stream-name={stream_name}"),
+        format!("--property=node.name={stream_name}"),
+        "--property=node.dont-reconnect=true".to_string(),
+        format!("--property=target.object={device}"),
+    ];
+    if channels == 2 {
+        args.push("--channel-map=front-left,front-right".to_string());
+    }
+    args
+}
+
+/// Build a `pacat` playback argument vector targeting a specific Pulse/PipeWire sink in 32-bit float.
+///
+/// Uses `--process-time-msec=10` and `--latency-msec=40` with explicit stereo channel mapping
+/// (`front-left,front-right`) and `node.dont-reconnect=true` so browsers and meeting apps consume
+/// a conventional stereo virtual mic without WirePlumber rerouting the stream.
+pub fn build_pulse_playback_args(
+    device: &str,
+    stream_name: &str,
+    rate: u32,
+    channels: u32,
+    latency_ms: u32,
+) -> Vec<String> {
+    let mut args = vec![
+        "pacat".to_string(),
+        "--playback".to_string(),
+        "--raw".to_string(),
+        format!("--device={device}"),
+        format!("--rate={rate}"),
+        "--format=float32le".to_string(),
+        format!("--channels={channels}"),
+        "--process-time-msec=10".to_string(),
+        format!("--latency-msec={latency_ms}"),
+        format!("--client-name={stream_name}"),
+        format!("--stream-name={stream_name}"),
+        format!("--property=node.name={stream_name}"),
+        "--property=node.dont-reconnect=true".to_string(),
+        format!("--property=target.object={device}"),
+    ];
+    if channels == 2 {
+        args.push("--channel-map=front-left,front-right".to_string());
+    }
+    args
+}
+
 /// Build a `pw-cat` argument vector isolated from WirePlumber auto-routing/reconnection.
 ///
 /// Setting both `node.autoconnect = false` and `node.dont-reconnect = true` prevents
@@ -424,5 +490,15 @@ mod tests {
             select_port_pairs("aux_src", "cap_aux", &out_ports, &in_ports, "", ""),
             pairs_from_json(&pp["aux_positional"])
         );
+
+        let pulse_rec = build_pulse_record_args("alsa_input.test", "nvb_mic_cap", SAMPLE_RATE, 1, 20);
+        assert!(pulse_rec.contains(&"--property=node.dont-reconnect=true".to_string()));
+        assert!(pulse_rec.contains(&"--property=target.object=alsa_input.test".to_string()));
+        assert!(pulse_rec.contains(&"--property=node.name=nvb_mic_cap".to_string()));
+
+        let pulse_play = build_pulse_playback_args("nv_broadcast_mic_bus", "nvb_mic_feed", SAMPLE_RATE, 2, 40);
+        assert!(pulse_play.contains(&"--property=node.dont-reconnect=true".to_string()));
+        assert!(pulse_play.contains(&"--property=target.object=nv_broadcast_mic_bus".to_string()));
+        assert!(pulse_play.contains(&"--channel-map=front-left,front-right".to_string()));
     }
 }

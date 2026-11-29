@@ -56,19 +56,20 @@ impl AudioBackend {
         }
     }
 
-    /// Resolve runtime `BroadcastConfig.audio_backend` (where `"auto"` selects DeepFilterNet3 + post-filter).
+    /// Resolve runtime `BroadcastConfig.audio_backend`.
+    ///
+    /// `"auto"` selects clean DeepFilterNet3 (`pf_beta = 0`) so speech stays natural and
+    /// unchopped even in noisy rooms; `"deepfilternet_pf"` opts into the stronger post-filter.
     pub fn from_config_str(name: &str) -> Self {
         match name.trim().to_ascii_lowercase().as_str() {
             "" | "auto" | "deepfilternet" | "deepfilternet3" | "dfn3" | "deep_filter"
-            | "deepfilternet_pf" | "dfn3_pf" | "deepfilternet3_pf" => {
-                Self::DeepFilterNetPostFilter
-            }
-            "deepfilternet_raw" | "dfn3_raw" => Self::DeepFilterNet,
+            | "deepfilternet_raw" | "dfn3_raw" => Self::DeepFilterNet,
+            "deepfilternet_pf" | "dfn3_pf" | "deepfilternet3_pf" => Self::DeepFilterNetPostFilter,
             "pyrnnoise" | "nnnoiseless" | "rnnoise" | "rnnoise_ladspa" | "webrtc_aec" => {
                 Self::Nnnoiseless
             }
             "dsp" | "wiener" | "ffmpeg_afftdn" => Self::Dsp,
-            _ => Self::DeepFilterNetPostFilter,
+            _ => Self::DeepFilterNet,
         }
     }
 
@@ -257,61 +258,153 @@ impl BiquadHighPass {
     }
 }
 
-/// 1st-order Butterworth low-pass crossover at 1100 Hz for Studio Voice 2-band tilt EQ.
+/// 2nd-order RBJ biquad filter (Direct Form II Transposed) used for broadcast voice EQ.
 #[derive(Debug, Clone)]
-struct StudioVoiceEq {
+struct BiquadSection {
     b0: f64,
     b1: f64,
+    b2: f64,
     a1: f64,
+    a2: f64,
     z0: f64,
-    initialized: bool,
+    z1: f64,
 }
 
-impl StudioVoiceEq {
-    fn new(sample_rate: u32) -> Self {
-        let k = (PI * 1100.0 / f64::from(sample_rate)).tan();
-        let b0 = k / (1.0 + k);
-        let b1 = b0;
-        let a1 = (k - 1.0) / (1.0 + k);
+impl BiquadSection {
+    fn passthrough() -> Self {
         Self {
-            b0,
-            b1,
-            a1,
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
             z0: 0.0,
-            initialized: false,
+            z1: 0.0,
+        }
+    }
+
+    /// Peaking EQ (RBJ Audio EQ Cookbook).
+    fn peaking(fs: u32, freq_hz: f64, q: f64, gain_db: f64) -> Self {
+        let a = 10.0_f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * freq_hz / f64::from(fs);
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q.max(0.1));
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha / a;
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+            z0: 0.0,
+            z1: 0.0,
+        }
+    }
+
+    /// High-shelf EQ (RBJ Audio EQ Cookbook, shelf slope `s = 0.7` = smooth Butterworth shelf).
+    fn high_shelf(fs: u32, freq_hz: f64, slope: f64, gain_db: f64) -> Self {
+        let a = 10.0_f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * freq_hz / f64::from(fs);
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha =
+            (sin_w0 / 2.0) * (((a + 1.0 / a) * (1.0 / slope.max(0.1) - 1.0) + 2.0).max(0.0)).sqrt();
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+        let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+        Self {
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
+            z0: 0.0,
+            z1: 0.0,
         }
     }
 
     fn reset(&mut self) {
         self.z0 = 0.0;
-        self.initialized = false;
+        self.z1 = 0.0;
+    }
+
+    #[inline]
+    fn tick(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.z0;
+        self.z0 = self.b1 * x - self.a1 * y + self.z1;
+        self.z1 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
+/// 3-band Broadcast Voice Parametric EQ (de-mud room cut + vocal presence lift + consonant air).
+#[derive(Debug, Clone)]
+struct StudioVoiceEq {
+    sample_rate: u32,
+    profile_cached: String,
+    band_low: BiquadSection,
+    band_presence: BiquadSection,
+    band_air: BiquadSection,
+}
+
+impl StudioVoiceEq {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate,
+            profile_cached: String::new(),
+            band_low: BiquadSection::passthrough(),
+            band_presence: BiquadSection::passthrough(),
+            band_air: BiquadSection::passthrough(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.band_low.reset();
+        self.band_presence.reset();
+        self.band_air.reset();
+    }
+
+    fn configure(&mut self, profile: &str) {
+        if self.profile_cached == profile {
+            return;
+        }
+        // Profiles tuned for speech intelligibility on laptop & 3.5 mm headset microphones:
+        // - Cut 280 Hz room/boxiness mud that makes small rooms sound hollow/echoey
+        // - Lift 3.2 kHz vocal presence to bring consonants forward
+        // - Gentle 7 kHz air shelf to restore inline headset high-frequency roll-off
+        let (low_hz, low_db, pres_db, air_db) = match profile {
+            "warm" => (220.0, 1.5, 2.0, 1.0),
+            "bright" => (280.0, -3.5, 4.5, 3.5),
+            "full" => (260.0, -1.5, 3.5, 2.5),
+            _ => (280.0, -2.5, 3.5, 2.5),
+        };
+        self.band_low = BiquadSection::peaking(self.sample_rate, low_hz, 1.0, low_db);
+        self.band_presence = BiquadSection::peaking(self.sample_rate, 3200.0, 0.9, pres_db);
+        self.band_air = BiquadSection::high_shelf(self.sample_rate, 7000.0, 0.7, air_db);
+        self.profile_cached = profile.to_string();
     }
 
     fn process_in_place(&mut self, samples: &mut [f32], profile: &str) {
         if samples.is_empty() {
             return;
         }
-        let (low_g, high_g): (f64, f64) = match profile {
-            "warm" => (1.30, 0.92),
-            "bright" => (0.88, 1.35),
-            "full" => (1.24, 1.22),
-            _ => (1.12, 1.15),
-        };
-        if !self.initialized {
-            // Steady-state DF-II state for DC step `samples[0]` (y_dc = x)
-            self.z0 = (1.0 - self.b0) * f64::from(samples[0]);
-            self.initialized = true;
-        }
-        let (b0, b1, a1) = (self.b0, self.b1, self.a1);
-        let mut z0 = self.z0;
+        self.configure(profile);
         for s in samples.iter_mut() {
             let x = f64::from(*s);
-            let low = b0 * x + z0;
-            z0 = b1 * x - a1 * low;
-            let high = x - low;
-            *s = (low * low_g + high * high_g).clamp(-1.0, 1.0) as f32;
+            let y1 = self.band_low.tick(x);
+            let y2 = self.band_presence.tick(y1);
+            let y3 = self.band_air.tick(y2);
+            *s = y3.clamp(-1.0, 1.0) as f32;
         }
-        self.z0 = z0;
     }
 }
 
@@ -393,7 +486,11 @@ impl AudioProcessor {
             match backend {
                 AudioBackend::DeepFilterNet | AudioBackend::DeepFilterNetPostFilter => {
                     df_post_filter = matches!(backend, AudioBackend::DeepFilterNetPostFilter);
-                    let mut rp = RuntimeParams::default_with_ch(1);
+                    // Disable deep-filter-rt's default min_db_thresh=-10 dB hard zero-mask gate
+                    // (which slams Tensor::zero across frames whenever lsnr dips below -10 dB,
+                    // audibly chopping soft syllables and word edges). Running full ERB+DF
+                    // continuously matches DeepFilterNet3's torchDF streaming ONNX behavior.
+                    let mut rp = RuntimeParams::default_with_ch(1).with_thresholds(-100.0, 100.0, 100.0);
                     if df_post_filter {
                         rp = rp.with_post_filter(0.02);
                     }
@@ -465,7 +562,7 @@ impl AudioProcessor {
             self.rnnoise = Some(DenoiseState::new());
         }
         if self.dfnet.is_some() {
-            let mut rp = RuntimeParams::default_with_ch(1);
+            let mut rp = RuntimeParams::default_with_ch(1).with_thresholds(-100.0, 100.0, 100.0);
             if self.df_post_filter {
                 rp = rp.with_post_filter(0.02);
             }
@@ -531,15 +628,15 @@ impl AudioProcessor {
 
         let mut nr_on = cfg.noise_removal_enabled;
         let mut nr_strength = cfg.noise_removal_strength.clamp(0.0, 1.0);
-        let mut echo_on = cfg.room_echo_removal_enabled;
-        let mut echo_strength = cfg.room_echo_removal_strength.clamp(0.0, 1.0);
+        let echo_on = cfg.room_echo_removal_enabled;
+        let echo_strength = cfg.room_echo_removal_strength.clamp(0.0, 1.0);
         let sv_on = cfg.studio_voice_enabled;
 
         if sv_on {
+            // Studio Voice ensures neural noise removal + broadcast parametric EQ + smooth AGC2,
+            // without forcing the secondary STFT spectral-subtraction echo pass.
             nr_on = true;
             nr_strength = nr_strength.max(0.85);
-            echo_on = true;
-            echo_strength = echo_strength.max(0.35);
         }
 
         // 1. High-pass rumble filter
@@ -586,7 +683,10 @@ impl AudioProcessor {
                 chunk_rms_db >= gate_thresh_db
             };
             let prev_gate = self.gate_gain;
-            let target_gate = if gate_open { 1.0 } else { 0.04 };
+            // DeepFilterNet3 already drops true silence to ~-80 dBFS natively; keep its gate floor
+            // gentle (0.35 = -9 dB) so soft mid-sentence syllables never chop out.
+            let closed_floor = if self.dfnet.is_some() && nr_on { 0.35 } else { 0.04 };
+            let target_gate = if gate_open { 1.0 } else { closed_floor };
             let coeff = if target_gate > prev_gate { 0.45 } else { 0.08 };
             self.gate_gain = prev_gate + coeff * (target_gate - prev_gate);
             let n = work.len().max(1) as f64;
@@ -597,30 +697,44 @@ impl AudioProcessor {
             }
         }
 
-        // 5. Speech-gated Voice Auto-Gain (per-sample smooth ramp, peak-headroom guarded so strong
-        //    mics never slam into the soft-knee limiter while quiet mics still boost cleanly)
+        // 5. Smooth Broadcast Leveler + 2.5:1 Vocal Compressor + Soft-Knee Limiter (AGC2 style)
+        //    Uses a continuous noise-floor confidence ramp (-48..-34 dBFS) instead of binary
+        //    VAD switching so voice never chops mid-sentence while silence stays unboosted.
         if cfg.auto_gain_enabled || sv_on {
             let target_db = cfg.auto_gain_target_db;
             let (chunk_rms_db, chunk_peak_db) = compute_rms_db(work);
-            let is_speech = if has_neural && nr_on {
-                self.vad_hold_frames > 0 && chunk_rms_db > -40.0
-            } else {
-                chunk_rms_db > -34.0
-            };
-            let prev_agc = self.agc_gain;
-            if is_speech {
-                let desired_db = (target_db - chunk_rms_db).clamp(-6.0, 12.0);
-                let chunk_peak_lin = 10.0_f64.powf(chunk_peak_db / 20.0).max(1e-4);
-                let max_safe_gain = (0.72 / chunk_peak_lin).clamp(0.5, 4.0);
-                let desired_lin = 10.0_f64.powf(desired_db / 20.0).min(max_safe_gain);
-                if desired_lin < prev_agc {
-                    // Fast downward attack + hard headroom cap prevents plosives from hitting limiter
-                    self.agc_gain = (0.35 * prev_agc + 0.65 * desired_lin).min(max_safe_gain);
+            let speech_weight = if has_neural && nr_on {
+                // Blend level confidence with gentle neural presence when noise removal is active
+                let level_w = ((chunk_rms_db + 48.0) / 14.0).clamp(0.0, 1.0);
+                if self.vad_hold_frames > 0 {
+                    level_w
                 } else {
-                    self.agc_gain = 0.88 * prev_agc + 0.12 * desired_lin;
+                    level_w * 0.65
                 }
             } else {
-                self.agc_gain = 0.96 * prev_agc + 0.04 * 1.0;
+                ((chunk_rms_db + 44.0) / 14.0).clamp(0.0, 1.0)
+            };
+            let prev_agc = self.agc_gain;
+            let chunk_peak_lin = 10.0_f64.powf(chunk_peak_db / 20.0).max(1e-4);
+            let max_safe_gain = (0.72 / chunk_peak_lin).clamp(0.5, 4.0);
+
+            if speech_weight > 0.02 {
+                // Soft vocal compression (2.5:1 above -24 dBFS) + upward leveling toward target_db
+                let comp_thresh = -24.0;
+                let over_db = (chunk_rms_db - comp_thresh).max(0.0);
+                let comp_reduction_db = over_db * (1.0 - 1.0 / 2.5);
+                let desired_db = (target_db - chunk_rms_db - comp_reduction_db).clamp(-6.0, 10.0);
+                let full_lin = 10.0_f64.powf(desired_db / 20.0).min(max_safe_gain);
+                let blended_lin = 1.0 + speech_weight * (full_lin - 1.0);
+                if blended_lin < prev_agc {
+                    // Fast downward attack + hard headroom cap prevents plosives from hitting limiter
+                    self.agc_gain = (0.40 * prev_agc + 0.60 * blended_lin).min(max_safe_gain);
+                } else {
+                    self.agc_gain = 0.88 * prev_agc + 0.12 * blended_lin;
+                }
+            } else {
+                // Smoothly relax back toward unity during silence so ambient floor never pumps
+                self.agc_gain = (0.95 * prev_agc + 0.05 * 1.0).min(max_safe_gain);
             }
             let n = work.len().max(1) as f64;
             let step = (self.agc_gain - prev_agc) / n;
@@ -668,30 +782,43 @@ impl AudioProcessor {
             self.df_last_atten_lim = atten_db;
         }
 
-        // Fast zero-allocation path when input is exactly 1 frame (480 samples) and queues are empty
-        if work.len() == RNNOISE_FRAME_SAMPLES
+        // Fast zero-allocation path when input is an exact multiple of 480 samples (e.g. 10 ms or 20 ms)
+        // and no partial remainder is buffered.
+        if work.len() >= RNNOISE_FRAME_SAMPLES
+            && work.len() % RNNOISE_FRAME_SAMPLES == 0
             && self.rn_in_buf.is_empty()
             && self.rn_out_buf.is_empty()
         {
-            if let Some(in_slice) = self.df_in.as_slice_mut() {
-                in_slice.copy_from_slice(work);
-            }
-            let lsnr = df
-                .process(self.df_in.view(), self.df_out.view_mut())
-                .unwrap_or(-15.0);
-            if let Some(out_slice) = self.df_out.as_slice() {
-                for (w, &den) in work.iter_mut().zip(out_slice.iter()) {
-                    *w = den.clamp(-1.0, 1.0);
+            let mut prob_sum = 0.0_f64;
+            let mut prob_cnt = 0u32;
+            for frame in work.chunks_exact_mut(RNNOISE_FRAME_SAMPLES) {
+                if let Some(in_slice) = self.df_in.as_slice_mut() {
+                    in_slice.copy_from_slice(frame);
+                }
+                let lsnr = df
+                    .process(self.df_in.view(), self.df_out.view_mut())
+                    .unwrap_or(-15.0);
+                if let Some(out_slice) = self.df_out.as_slice() {
+                    for (w, &den) in frame.iter_mut().zip(out_slice.iter()) {
+                        *w = den.clamp(-1.0, 1.0);
+                    }
+                }
+                let p = ((f64::from(lsnr) + 12.0) / 22.0).clamp(0.0, 1.0);
+                prob_sum += p;
+                prob_cnt += 1;
+                if p > 0.35 {
+                    self.vad_hold_frames = 25;
+                } else if self.vad_hold_frames > 0 {
+                    self.vad_hold_frames -= 1;
                 }
             }
-            let p = ((f64::from(lsnr) + 8.0) / 20.0).clamp(0.0, 1.0);
-            self.last_speech_prob = p;
-            if p > 0.35 {
-                self.vad_hold_frames = 14;
-            } else if self.vad_hold_frames > 0 {
-                self.vad_hold_frames -= 1;
-            }
-            return p;
+            let avg_p = if prob_cnt > 0 {
+                prob_sum / f64::from(prob_cnt)
+            } else {
+                0.0
+            };
+            self.last_speech_prob = avg_p;
+            return avg_p;
         }
 
         // General arbitrary chunk length path
@@ -708,11 +835,11 @@ impl AudioProcessor {
             let lsnr = df
                 .process(self.df_in.view(), self.df_out.view_mut())
                 .unwrap_or(-15.0);
-            let p = ((f64::from(lsnr) + 8.0) / 20.0).clamp(0.0, 1.0);
+            let p = ((f64::from(lsnr) + 12.0) / 22.0).clamp(0.0, 1.0);
             prob_sum += p;
             prob_cnt += 1;
             if p > 0.35 {
-                self.vad_hold_frames = 14;
+                self.vad_hold_frames = 25;
             } else if self.vad_hold_frames > 0 {
                 self.vad_hold_frames -= 1;
             }

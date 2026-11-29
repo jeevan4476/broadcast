@@ -1,32 +1,53 @@
-//! PipeWire virtual device manager and real-time Rust audio bridge engine.
+//! PipeWire-Pulse virtual device manager and real-time Rust audio bridge engine.
 //!
-//! Uses typed `PhysicalDevice` / `VirtualDevice` invariants from `nvb-core` plus
-//! isolated `pw-cat` (`node.autoconnect = false`, `node.dont-reconnect = true`)
-//! and explicit `pw-link` routing to guarantee zero acoustic/digital feedback loops.
+//! Architecture:
+//! - Uses a browser-compatible stereo 48 kHz `module-null-sink` (`nv_broadcast_mic_bus`)
+//!   paired with `module-remap-source` (`nv_broadcast_mic`, `front-left,front-right`),
+//!   avoiding mono `Audio/Source/Virtual` resampling quirks in Chromium/Discord.
+//! - Captures 20 ms float32le blocks (960 samples = 2x 10 ms neural hops) directly from
+//!   the verified physical source (`parec --device=<phys>`) so there is no lossy s16
+//!   quantization and no `node.group` scheduling lockstep.
+//! - Decouples playback into a dedicated output worker thread with a bounded 200 ms
+//!   freshness queue feeding `pacat --latency-msec=40 --process-time-msec=10`, so a
+//!   stalled consumer never blocks capture or builds unbounded FIFO latency.
+//! - Typed `PhysicalDevice` / `VirtualDevice` invariants from `nvb-core` guarantee zero
+//!   virtual-to-virtual feedback loops, while a hot-plug watchdog transparently switches
+//!   between built-in `Mic1` and 3.5 mm `Headset` / `Mic2` when headphones are plugged.
 
+use std::collections::VecDeque;
+use std::fs;
 use std::io::{Read, Write};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nvb_core::config::BroadcastConfig;
-use nvb_core::devices::{list_audio_devices, run_cmd, AudioDevice};
+use nvb_core::devices::{command_exists, list_audio_devices, run_cmd, AudioDevice};
 use serde_json::{json, Value};
 
 use crate::{
-    build_isolated_pw_cat_args, compute_rms_db, compute_waveform_peaks, generate_sample_clip,
-    is_pw_link_active, is_virtual_broadcast_node, parse_pw_links, pcm16_to_f32,
-    select_port_pairs, write_wav_mono16, AudioBackend, AudioMeterReading, AudioProcessConfig,
-    AudioProcessor, PhysicalDevice, PwCatMode, DEFAULT_LATENCY_MS, RNNOISE_FRAME_SAMPLES,
-    SAMPLE_RATE, VIRTUAL_MIC_SINK_NAME, VIRTUAL_MIC_SOURCE_NAME, VIRTUAL_SPEAKER_SINK_NAME,
+    build_pulse_playback_args, build_pulse_record_args, compute_rms_db, compute_waveform_peaks,
+    generate_sample_clip, is_virtual_broadcast_node, parse_pw_links, select_port_pairs,
+    write_wav_mono16, AudioBackend, AudioMeterReading, AudioProcessConfig, AudioProcessor,
+    PhysicalDevice, RNNOISE_FRAME_SAMPLES, SAMPLE_RATE, VIRTUAL_MIC_SINK_NAME,
+    VIRTUAL_MIC_SOURCE_NAME, VIRTUAL_SPEAKER_SINK_NAME,
 };
 
 const MIC_CAPTURE_NODE: &str = "nvb_mic_cap";
 const MIC_PLAYBACK_NODE: &str = "nvb_mic_feed";
+const MIC_AEC_SOURCE_NODE: &str = "nvb_aec_source";
 const SPK_CAPTURE_NODE: &str = "nvb_spk_cap";
 const SPK_PLAYBACK_NODE: &str = "nvb_spk_out";
+
+/// 20 ms capture blocks (960 samples = 2 x 480-sample neural hops at 48 kHz).
+const CAPTURE_BLOCK_SAMPLES: usize = RNNOISE_FRAME_SAMPLES * 2;
+const CAPTURE_LATENCY_MS: u32 = 20;
+const PLAYBACK_LATENCY_MS: u32 = 40;
+const OUTPUT_QUEUE_MAX_CHUNKS: usize = 16;
+const OUTPUT_QUEUE_MAX_AGE: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Default)]
 pub struct PipeWireVirtualManager {
@@ -39,33 +60,97 @@ impl PipeWireVirtualManager {
     pub fn find_existing_virtual_nodes() -> Value {
         let (_, src_out, _) = run_cmd("pactl", &["list", "short", "sources"]);
         let (_, sink_out, _) = run_cmd("pactl", &["list", "short", "sinks"]);
+        let has_exact = |table: &str, target: &str| {
+            table
+                .lines()
+                .filter_map(|line| line.split_whitespace().nth(1))
+                .any(|name| name == target)
+        };
         json!({
-            "virtual_mic_source": src_out.contains(VIRTUAL_MIC_SOURCE_NAME),
-            "virtual_mic_sink": sink_out.contains(VIRTUAL_MIC_SINK_NAME),
-            "virtual_speaker_sink": sink_out.contains(VIRTUAL_SPEAKER_SINK_NAME),
+            "virtual_mic_source": has_exact(&src_out, VIRTUAL_MIC_SOURCE_NAME),
+            "virtual_mic_sink": has_exact(&sink_out, VIRTUAL_MIC_SINK_NAME),
+            "virtual_speaker_sink": has_exact(&sink_out, VIRTUAL_SPEAKER_SINK_NAME),
         })
+    }
+
+    fn unload_modules_matching(needles: &[&str]) {
+        let (_, mods, _) = run_cmd("pactl", &["list", "short", "modules"]);
+        // Unload remap-sources before null-sinks to avoid dependent module errors.
+        let mut ids: Vec<(bool, String)> = Vec::new();
+        for line in mods.lines() {
+            if needles.iter().any(|n| line.contains(n)) {
+                if let Some(id) = line.split_whitespace().next() {
+                    let is_remap = line.contains("module-remap-source");
+                    ids.push((is_remap, id.to_string()));
+                }
+            }
+        }
+        ids.sort_by_key(|(is_remap, _)| !*is_remap);
+        for (_, id) in ids {
+            let _ = run_cmd("pactl", &["unload-module", &id]);
+        }
     }
 
     pub fn ensure_virtual_mic(&mut self) -> Result<(), String> {
         let nodes = Self::find_existing_virtual_nodes();
-        if !nodes["virtual_mic_source"].as_bool().unwrap_or(false) {
-            let (ok, out, err) = run_cmd(
-                "pactl",
-                &[
-                    "load-module",
-                    "module-null-sink",
-                    "media.class=Audio/Source/Virtual",
-                    &format!("sink_name={VIRTUAL_MIC_SOURCE_NAME}"),
-                    "sink_properties=device.description=\"NVIDIA\\ Broadcast\\ (Microphone)\"",
-                    "channel_map=mono",
-                    "rate=48000",
-                ],
-            );
-            if !ok {
-                return Err(format!("Failed to create virtual mic source: {err}"));
-            }
-            self.mic_src_mod = Some(out);
+        let has_sink = nodes["virtual_mic_sink"].as_bool().unwrap_or(false);
+        let has_src = nodes["virtual_mic_source"].as_bool().unwrap_or(false);
+        if has_sink && has_src {
+            return Ok(());
         }
+
+        // Tear down any partial or legacy single-module virtual mic before creating
+        // the clean stereo sink + remap-source pair.
+        if has_sink || has_src {
+            Self::unload_modules_matching(&[VIRTUAL_MIC_SOURCE_NAME, VIRTUAL_MIC_SINK_NAME]);
+            self.mic_src_mod = None;
+            self.mic_sink_mod = None;
+            thread::sleep(Duration::from_millis(80));
+        }
+
+        let (ok, sink_id, err) = run_cmd(
+            "pactl",
+            &[
+                "load-module",
+                "module-null-sink",
+                &format!("sink_name={VIRTUAL_MIC_SINK_NAME}"),
+                "sink_properties='device.description=\"NVIDIA Broadcast (Mic Bus)\"'",
+                "rate=48000",
+                "channels=2",
+                "channel_map=front-left,front-right",
+            ],
+        );
+        if !ok {
+            return Err(format!("Failed to create virtual mic sink: {err}"));
+        }
+        self.mic_sink_mod = Some(sink_id.clone());
+
+        let (ok, src_id, err) = run_cmd(
+            "pactl",
+            &[
+                "load-module",
+                "module-remap-source",
+                &format!("master={VIRTUAL_MIC_SINK_NAME}.monitor"),
+                &format!("source_name={VIRTUAL_MIC_SOURCE_NAME}"),
+                "source_properties='device.description=\"NVIDIA Broadcast (Microphone)\"'",
+                "channels=2",
+                "master_channel_map=front-left,front-right",
+                "channel_map=front-left,front-right",
+            ],
+        );
+        if !ok {
+            let _ = run_cmd("pactl", &["unload-module", sink_id.trim()]);
+            self.mic_sink_mod = None;
+            return Err(format!("Failed to create virtual mic remap source: {err}"));
+        }
+        self.mic_src_mod = Some(src_id);
+        thread::sleep(Duration::from_millis(80));
+        // Reset stereo channel volumes to 100% / unmuted so WirePlumber cannot carry over
+        // a stale 1-channel mono volume as [100%, 0%] balance=-1.00 on the stereo source.
+        let _ = run_cmd("pactl", &["set-sink-mute", VIRTUAL_MIC_SINK_NAME, "0"]);
+        let _ = run_cmd("pactl", &["set-sink-volume", VIRTUAL_MIC_SINK_NAME, "100%"]);
+        let _ = run_cmd("pactl", &["set-source-mute", VIRTUAL_MIC_SOURCE_NAME, "0"]);
+        let _ = run_cmd("pactl", &["set-source-volume", VIRTUAL_MIC_SOURCE_NAME, "100%"]);
         Ok(())
     }
 
@@ -78,15 +163,17 @@ impl PipeWireVirtualManager {
                     "load-module",
                     "module-null-sink",
                     &format!("sink_name={VIRTUAL_SPEAKER_SINK_NAME}"),
-                    "sink_properties=device.description=\"NVIDIA\\ Broadcast\\ (Speakers)\"",
+                    "sink_properties='device.description=\"NVIDIA Broadcast (Speakers)\"'",
                     "rate=48000",
                     "channels=2",
+                    "channel_map=front-left,front-right",
                 ],
             );
             if !ok {
                 return Err(format!("Failed to create virtual speaker sink: {err}"));
             }
             self.spk_sink_mod = Some(out);
+            thread::sleep(Duration::from_millis(80));
         }
         Ok(())
     }
@@ -200,27 +287,11 @@ impl PipeWireVirtualManager {
             }
         }
 
-        // Also sweep any leftover modules matching our virtual node names
-        let (_, mods, _) = run_cmd("pactl", &["list", "short", "modules"]);
-        for line in mods.lines() {
-            if line.contains(VIRTUAL_MIC_SOURCE_NAME)
-                || line.contains(VIRTUAL_MIC_SINK_NAME)
-                || line.contains(VIRTUAL_SPEAKER_SINK_NAME)
-            {
-                if let Some(id) = line.split_whitespace().next() {
-                    let _ = run_cmd("pactl", &["unload-module", id]);
-                }
-            }
-        }
-    }
-}
-
-fn link_with_retry(src: &str, dst: &str) {
-    for _ in 0..12 {
-        if PipeWireVirtualManager::link_nodes(src, dst).is_ok() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(80));
+        Self::unload_modules_matching(&[
+            VIRTUAL_MIC_SOURCE_NAME,
+            VIRTUAL_MIC_SINK_NAME,
+            VIRTUAL_SPEAKER_SINK_NAME,
+        ]);
     }
 }
 
@@ -240,6 +311,9 @@ fn sleep_interruptible(running: &AtomicBool, total: Duration) -> bool {
 
 fn terminate_pids(pids: &[u32]) {
     for &pid in pids {
+        if pid == 0 {
+            continue;
+        }
         let _ = Command::new("kill")
             .args(["-TERM", &pid.to_string()])
             .stdin(Stdio::null())
@@ -249,26 +323,271 @@ fn terminate_pids(pids: &[u32]) {
     }
 }
 
-fn spawn_pw_cat(mode: PwCatMode, node_name: &str, channels: u32) -> Result<Child, String> {
-    // Playback streams get a 60 ms jitter buffer so ALSA capture clock <-> PipeWire virtual
-    // clock phase jitter never causes periodic 512-sample underruns (ERR=0 in pw-top).
-    let latency_ms = match mode {
-        PwCatMode::Record => DEFAULT_LATENCY_MS,
-        PwCatMode::Playback => 60,
-    };
-    let args = build_isolated_pw_cat_args(mode, node_name, SAMPLE_RATE, channels, latency_ms);
-    let mut cmd = Command::new(&args[0]);
-    cmd.args(&args[1..]).stderr(Stdio::null());
-    match mode {
-        PwCatMode::Record => {
-            cmd.stdin(Stdio::null()).stdout(Stdio::piped());
+fn has_pipewire_webrtc_aec() -> bool {
+    if !command_exists("pipewire") {
+        return false;
+    }
+    let dirs = [
+        "/usr/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/usr/lib",
+    ];
+    dirs.iter().any(|dir| {
+        Path::new(dir)
+            .join("pipewire-0.3/libpipewire-module-echo-cancel.so")
+            .is_file()
+            && Path::new(dir)
+                .join("spa-0.2/aec/libspa-aec-webrtc.so")
+                .is_file()
+    })
+}
+
+fn pipewire_source_exists(name: &str) -> bool {
+    let (_, src_out, _) = run_cmd("pactl", &["list", "short", "sources"]);
+    src_out
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .any(|s| s == name)
+}
+
+/// Spawn a lightweight PipeWire WebRTC AEC3 (`monitor.mode = true`) sidecar process.
+///
+/// Mirrors the industry-standard VoIP pipeline (Discord/Zoom/WebRTC/NVIDIA Broadcast):
+/// runs High-Pass + reference-based WebRTC AEC3 on the raw microphone using a read-only
+/// monitor tap of the active speaker/headphone sink BEFORE DeepFilterNet3 denoises the
+/// audio, while leaving playback routing untouched (`monitor.mode = true`).
+fn spawn_webrtc_aec_sidecar(mic_device: &str, spk_device: &str) -> Option<Child> {
+    if mic_device.is_empty() || spk_device.is_empty() || !has_pipewire_webrtc_aec() {
+        return None;
+    }
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let conf = format!(
+        r#"context.properties = {{
+    log.level = 0
+}}
+context.spa-libs = {{
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}}
+context.modules = [
+    {{ name = libpipewire-module-rt
+      args = {{ nice.level = -11 }}
+      flags = [ ifexists nofail ]
+    }}
+    {{ name = libpipewire-module-protocol-native }}
+    {{ name = libpipewire-module-client-node }}
+    {{ name = libpipewire-module-adapter }}
+    {{ name = libpipewire-module-echo-cancel
+      args = {{
+        library.name = aec/libspa-aec-webrtc
+        monitor.mode = true
+        node.latency = 480/48000
+        audio.rate = 48000
+        audio.channels = 1
+        audio.position = [ MONO ]
+        aec.args = {{
+            webrtc.high_pass_filter = true
+            webrtc.noise_suppression = false
+            webrtc.gain_control = false
+            webrtc.mobile_mode = false
+        }}
+        capture.props = {{
+            node.name = "nvb_aec_capture"
+            node.description = "NVIDIA Broadcast AEC Mic"
+            node.dont-reconnect = true
+            target.object = "{mic}"
+        }}
+        source.props = {{
+            node.name = "{aec_src}"
+            node.description = "NVIDIA Broadcast AEC Source"
+        }}
+        sink.props = {{
+            node.name = "nvb_aec_monitor"
+            node.description = "NVIDIA Broadcast AEC Reference"
+            node.dont-reconnect = true
+            stream.capture.sink = true
+            target.object = "{spk}"
+        }}
+      }}
+    }}
+]
+"#,
+        mic = esc(mic_device),
+        spk = esc(spk_device),
+        aec_src = MIC_AEC_SOURCE_NODE,
+    );
+
+    let conf_path = std::env::temp_dir().join(format!("nvb-webrtc-aec-{}.conf", std::process::id()));
+    if fs::write(&conf_path, conf).is_err() {
+        return None;
+    }
+    let mut child = Command::new("pipewire")
+        .args(["-c", conf_path.to_string_lossy().as_ref()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    // Wait up to 1.2s for PipeWire to register `nvb_aec_source`
+    for _ in 0..12 {
+        if let Ok(Some(_)) = child.try_wait() {
+            return None;
         }
-        PwCatMode::Playback => {
-            cmd.stdin(Stdio::piped()).stdout(Stdio::null());
+        if pipewire_source_exists(MIC_AEC_SOURCE_NODE) {
+            return Some(child);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+fn spawn_pulse_record(device: &str, stream_name: &str, channels: u32) -> Result<Child, String> {
+    let args = build_pulse_record_args(device, stream_name, SAMPLE_RATE, channels, CAPTURE_LATENCY_MS);
+    Command::new(&args[0])
+        .args(&args[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn parec ({stream_name} -> {device}): {e}"))
+}
+
+fn spawn_pulse_playback(device: &str, stream_name: &str, channels: u32) -> Result<Child, String> {
+    let args = build_pulse_playback_args(device, stream_name, SAMPLE_RATE, channels, PLAYBACK_LATENCY_MS);
+    Command::new(&args[0])
+        .args(&args[1..])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn pacat ({stream_name} -> {device}): {e}"))
+}
+
+/// Bounded freshness queue decoupling audio capture/DSP from playback pipe writes.
+///
+/// If the downstream sink momentarily stalls, the oldest stale blocks are dropped
+/// rather than blocking capture or accumulating multi-second audio latency.
+struct OutputQueue {
+    state: Mutex<OutputQueueState>,
+    cv: Condvar,
+}
+
+struct OutputQueueState {
+    items: VecDeque<(Instant, Vec<u8>)>,
+    closed: bool,
+}
+
+impl OutputQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(OutputQueueState {
+                items: VecDeque::with_capacity(OUTPUT_QUEUE_MAX_CHUNKS),
+                closed: false,
+            }),
+            cv: Condvar::new(),
         }
     }
-    cmd.spawn()
-        .map_err(|e| format!("Failed to spawn pw-cat ({node_name}): {e}"))
+
+    fn push(&self, payload: Vec<u8>) {
+        if let Ok(mut st) = self.state.lock() {
+            if st.closed {
+                return;
+            }
+            while st.items.len() >= OUTPUT_QUEUE_MAX_CHUNKS {
+                st.items.pop_front();
+            }
+            st.items.push_back((Instant::now(), payload));
+            self.cv.notify_one();
+        }
+    }
+
+    fn pop_fresh(&self) -> Option<Vec<u8>> {
+        let mut st = self.state.lock().ok()?;
+        loop {
+            while let Some((ts, payload)) = st.items.pop_front() {
+                if ts.elapsed() <= OUTPUT_QUEUE_MAX_AGE {
+                    return Some(payload);
+                }
+            }
+            if st.closed {
+                return None;
+            }
+            let (guard, _) = self.cv.wait_timeout(st, Duration::from_millis(100)).ok()?;
+            st = guard;
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.closed = true;
+            st.items.clear();
+            self.cv.notify_all();
+        }
+    }
+}
+
+fn bytes_to_f32_into(raw: &[u8], dst: &mut [f32]) {
+    for (out, chunk) in dst.iter_mut().zip(raw.as_chunks::<4>().0) {
+        *out = f32::from_le_bytes(*chunk);
+    }
+}
+
+fn mono_f32_to_stereo_bytes(mono: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(mono.len() * 8);
+    for &s in mono {
+        let b = s.clamp(-1.0, 1.0).to_le_bytes();
+        out.extend_from_slice(&b);
+        out.extend_from_slice(&b);
+    }
+    out
+}
+
+fn deinterleave_stereo_f32(raw: &[u8], left: &mut [f32], right: &mut [f32]) {
+    for ((l, r), frame) in left
+        .iter_mut()
+        .zip(right.iter_mut())
+        .zip(raw.as_chunks::<8>().0)
+    {
+        *l = f32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+        *r = f32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+    }
+}
+
+fn interleave_stereo_f32(left: &[f32], right: &[f32]) -> Vec<u8> {
+    let n = left.len().min(right.len());
+    let mut out = Vec::with_capacity(n * 8);
+    for i in 0..n {
+        out.extend_from_slice(&left[i].clamp(-1.0, 1.0).to_le_bytes());
+        out.extend_from_slice(&right[i].clamp(-1.0, 1.0).to_le_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+fn deinterleave_stereo_s16(interleaved: &[u8], left: &mut [u8], right: &mut [u8]) {
+    for (i, frame) in interleaved.as_chunks::<4>().0.iter().enumerate() {
+        let off = i * 2;
+        left[off] = frame[0];
+        left[off + 1] = frame[1];
+        right[off] = frame[2];
+        right[off + 1] = frame[3];
+    }
+}
+
+#[cfg(test)]
+fn interleave_stereo_s16(left: &[u8], right: &[u8], out: &mut [u8]) {
+    for i in 0..(out.len() / 4) {
+        let off = i * 2;
+        let dst = i * 4;
+        out[dst] = left[off];
+        out[dst + 1] = left[off + 1];
+        out[dst + 2] = right[off];
+        out[dst + 3] = right[off + 1];
+    }
 }
 
 fn mic_config_from_broadcast(cfg: &BroadcastConfig) -> AudioProcessConfig {
@@ -329,7 +648,6 @@ fn pick_preferred_physical_mic<'a>(
     mics: &'a [AudioDevice],
     spks: &[AudioDevice],
 ) -> Option<&'a AudioDevice> {
-    // 1. If user's active default mic is an external Bluetooth or USB headset/mic, use it
     if let Some(ext_def) = mics.iter().find(|d| {
         d.is_default && !d.is_virtual && {
             let low = d.name.to_ascii_lowercase();
@@ -339,7 +657,6 @@ fn pick_preferred_physical_mic<'a>(
         return Some(ext_def);
     }
 
-    // 2. Auto-switch between 3.5mm headset mic (Mic2/Headset) and built-in laptop mic (Mic1)
     let wired_hp_plugged = spks
         .iter()
         .any(|s| !s.is_virtual && s.name.contains("HiFi__Headphones"));
@@ -360,24 +677,12 @@ fn pick_preferred_physical_mic<'a>(
     pick_preferred_physical_device(mics)
 }
 
-fn deinterleave_stereo_s16(interleaved: &[u8], left: &mut [u8], right: &mut [u8]) {
-    for (i, frame) in interleaved.as_chunks::<4>().0.iter().enumerate() {
-        let off = i * 2;
-        left[off] = frame[0];
-        left[off + 1] = frame[1];
-        right[off] = frame[2];
-        right[off + 1] = frame[3];
-    }
-}
-
-fn interleave_stereo_s16(left: &[u8], right: &[u8], out: &mut [u8]) {
-    for i in 0..(out.len() / 4) {
-        let off = i * 2;
-        let dst = i * 4;
-        out[dst] = left[off];
-        out[dst + 1] = left[off + 1];
-        out[dst + 2] = right[off];
-        out[dst + 3] = right[off + 1];
+fn set_tracked_pid(pids: &Mutex<Vec<u32>>, slot_idx: usize, pid: u32) {
+    if let Ok(mut guard) = pids.lock() {
+        if guard.len() <= slot_idx {
+            guard.resize(slot_idx + 1, 0);
+        }
+        guard[slot_idx] = pid;
     }
 }
 
@@ -406,11 +711,11 @@ impl AudioEngine {
             mic_pids: Arc::new(Mutex::new(Vec::new())),
             spk_pids: Arc::new(Mutex::new(Vec::new())),
             mic_meter: Arc::new(RwLock::new(AudioMeterReading {
-                backend: "nnnoiseless".to_string(),
+                backend: "deepfilternet3".to_string(),
                 ..AudioMeterReading::default()
             })),
             spk_meter: Arc::new(RwLock::new(AudioMeterReading {
-                backend: "nnnoiseless".to_string(),
+                backend: "deepfilternet3".to_string(),
                 ..AudioMeterReading::default()
             })),
             mic_thread: Mutex::new(None),
@@ -431,7 +736,7 @@ impl AudioEngine {
         self.config
             .read()
             .map(|c| AudioBackend::from_config_str(&c.audio_backend).as_str())
-            .unwrap_or("deepfilternet3_pf")
+            .unwrap_or("deepfilternet3")
     }
 
     pub fn mic_meter(&self) -> AudioMeterReading {
@@ -492,6 +797,10 @@ impl AudioEngine {
             Ok(p) => p,
             Err(e) => return (false, e),
         };
+        let initial_spk = self
+            .resolve_physical_speaker()
+            .map(|p| p.as_str().to_string())
+            .unwrap_or_default();
         if let Ok(mut pw) = self.pw.lock() {
             if let Err(e) = pw.ensure_virtual_mic() {
                 return (false, e);
@@ -502,121 +811,207 @@ impl AudioEngine {
             .config
             .read()
             .map(|c| AudioBackend::from_config_str(&c.audio_backend))
-            .unwrap_or(AudioBackend::DeepFilterNetPostFilter);
+            .unwrap_or(AudioBackend::DeepFilterNet);
         let backend_label = backend.as_str();
         let running = Arc::clone(&self.mic_running);
         let cfg_arc = Arc::clone(&self.config);
         let meter_arc = Arc::clone(&self.mic_meter);
         let pids_arc = Arc::clone(&self.mic_pids);
-        let phys_name = phys.as_str().to_string();
+        let desired_pair = Arc::new(Mutex::new((phys.as_str().to_string(), initial_spk)));
+        let phys_display = phys.as_str().to_string();
         running.store(true, Ordering::SeqCst);
 
         let handle = thread::spawn(move || {
             let mut active_backend = backend;
             let mut proc = AudioProcessor::with_backend(SAMPLE_RATE, active_backend);
-            let mut rec = match spawn_pw_cat(PwCatMode::Record, MIC_CAPTURE_NODE, 1) {
-                Ok(c) => c,
-                Err(_) => {
-                    running.store(false, Ordering::SeqCst);
-                    return;
-                }
-            };
-            let mut play = match spawn_pw_cat(PwCatMode::Playback, MIC_PLAYBACK_NODE, 1) {
-                Ok(c) => c,
-                Err(_) => {
-                    let _ = rec.kill();
-                    let _ = rec.wait();
-                    running.store(false, Ordering::SeqCst);
-                    return;
-                }
-            };
-            if let Ok(mut slot) = pids_arc.lock() {
-                *slot = vec![rec.id(), play.id()];
-            }
+            let out_queue = Arc::new(OutputQueue::new());
 
-            link_with_retry(&phys_name, MIC_CAPTURE_NODE);
-            link_with_retry(MIC_PLAYBACK_NODE, VIRTUAL_MIC_SOURCE_NAME);
-
-            // Independent self-healing & headset hot-plug watchdog so links recover after
-            // suspend/resume and automatically switch Mic1 <-> Mic2 when headphones are plugged/unplugged.
-            let wd_running = Arc::clone(&running);
-            let wd_cfg = Arc::clone(&cfg_arc);
-            let mut wd_phys = phys_name.clone();
-            let wd = thread::spawn(move || {
-                while sleep_interruptible(&wd_running, Duration::from_secs(2)) {
-                    let is_auto = wd_cfg
-                        .read()
-                        .map(|c| c.microphone.device.is_empty() || c.microphone.device == "auto")
-                        .unwrap_or(true);
-                    if is_auto {
-                        let (mics, spks, _, _) = list_audio_devices(false, false);
-                        if let Some(pref) = pick_preferred_physical_mic(&mics, &spks) {
-                            if pref.name != wd_phys {
-                                PipeWireVirtualManager::unlink_nodes(&wd_phys, MIC_CAPTURE_NODE);
-                                wd_phys = pref.name.clone();
-                                let _ = PipeWireVirtualManager::link_nodes(&wd_phys, MIC_CAPTURE_NODE);
+            // Dedicated stereo float32 playback worker feeding the virtual mic bus sink.
+            let out_running = Arc::clone(&running);
+            let out_q_worker = Arc::clone(&out_queue);
+            let out_pids = Arc::clone(&pids_arc);
+            let out_worker = thread::spawn(move || {
+                while out_running.load(Ordering::Relaxed) {
+                    let mut play = match spawn_pulse_playback(VIRTUAL_MIC_SINK_NAME, MIC_PLAYBACK_NODE, 2) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            if !sleep_interruptible(&out_running, Duration::from_millis(500)) {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    set_tracked_pid(&out_pids, 1, play.id());
+                    if let Some(mut stdin) = play.stdin.take() {
+                        while out_running.load(Ordering::Relaxed) {
+                            let Some(payload) = out_q_worker.pop_fresh() else {
+                                break;
+                            };
+                            if stdin.write_all(&payload).is_err() {
+                                break;
                             }
                         }
                     }
-                    let (_, raw_links, _) = run_cmd("pw-link", &["-l"]);
-                    let links = parse_pw_links(&raw_links);
-                    if !is_pw_link_active(&wd_phys, MIC_CAPTURE_NODE, &links) {
-                        let _ = PipeWireVirtualManager::link_nodes(&wd_phys, MIC_CAPTURE_NODE);
+                    let _ = play.kill();
+                    let _ = play.wait();
+                    set_tracked_pid(&out_pids, 1, 0);
+                    if !out_running.load(Ordering::Relaxed) {
+                        break;
                     }
-                    if !is_pw_link_active(MIC_PLAYBACK_NODE, VIRTUAL_MIC_SOURCE_NAME, &links) {
-                        let _ = PipeWireVirtualManager::link_nodes(
-                            MIC_PLAYBACK_NODE,
-                            VIRTUAL_MIC_SOURCE_NAME,
-                        );
+                    let _ = sleep_interruptible(&out_running, Duration::from_millis(200));
+                }
+            });
+
+            // Hot-plug watchdog: switches capture source (and WebRTC AEC3 reference speaker)
+            // cleanly when a 3.5mm headset is plugged/unplugged or a USB/Bluetooth mic changes.
+            let wd_running = Arc::clone(&running);
+            let wd_cfg = Arc::clone(&cfg_arc);
+            let wd_pair = Arc::clone(&desired_pair);
+            let wd_pids = Arc::clone(&pids_arc);
+            let wd = thread::spawn(move || {
+                while sleep_interruptible(&wd_running, Duration::from_secs(2)) {
+                    let (configured_mic, configured_spk) = wd_cfg
+                        .read()
+                        .map(|c| (c.microphone.device.clone(), c.speaker.device.clone()))
+                        .unwrap_or_else(|_| ("auto".to_string(), "auto".to_string()));
+                    let (mics, spks, _, _) = list_audio_devices(false, false);
+                    let next_mic = if configured_mic.is_empty() || configured_mic == "auto" {
+                        pick_preferred_physical_mic(&mics, &spks)
+                            .and_then(|d| PhysicalDevice::try_new(d.name.clone()).ok())
+                            .map(|p| p.as_str().to_string())
+                    } else {
+                        PhysicalDevice::try_new(configured_mic)
+                            .ok()
+                            .map(|p| p.as_str().to_string())
+                    };
+                    let next_spk = if configured_spk.is_empty() || configured_spk == "auto" {
+                        pick_preferred_physical_device(&spks)
+                            .and_then(|d| PhysicalDevice::try_new(d.name.clone()).ok())
+                            .map(|p| p.as_str().to_string())
+                            .unwrap_or_default()
+                    } else {
+                        PhysicalDevice::try_new(configured_spk)
+                            .ok()
+                            .map(|p| p.as_str().to_string())
+                            .unwrap_or_default()
+                    };
+                    if let Some(target_mic) = next_mic {
+                        let switched = if let Ok(mut cur) = wd_pair.lock() {
+                            if cur.0 != target_mic || cur.1 != next_spk {
+                                cur.0 = target_mic;
+                                cur.1 = next_spk;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if switched {
+                            if let Ok(pids) = wd_pids.lock() {
+                                let cap_pid = pids.first().copied().unwrap_or(0);
+                                let aec_pid = pids.get(2).copied().unwrap_or(0);
+                                terminate_pids(&[cap_pid, aec_pid]);
+                            }
+                        }
                     }
                 }
             });
 
-            let mut buf = [0u8; RNNOISE_FRAME_SAMPLES * 2];
+            let mut raw_buf = [0u8; CAPTURE_BLOCK_SAMPLES * 4];
+            let mut mono_f32 = [0.0_f32; CAPTURE_BLOCK_SAMPLES];
 
-            if let (Some(mut stdout), Some(mut stdin)) = (rec.stdout.take(), play.stdin.take()) {
-                // Pre-fill 30 ms of silence into the 60 ms playback ring so PipeWire never underruns
-                let prefill = vec![0u8; RNNOISE_FRAME_SAMPLES * 2 * 3];
-                let _ = stdin.write_all(&prefill);
-                let _ = stdin.flush();
-                while running.load(Ordering::Relaxed) {
-                    if stdout.read_exact(&mut buf).is_err() {
+            while running.load(Ordering::Relaxed) {
+                let (target_mic, target_spk) = desired_pair
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                if target_mic.is_empty() || is_virtual_broadcast_node(&target_mic) {
+                    if !sleep_interruptible(&running, Duration::from_millis(500)) {
                         break;
                     }
-                    let (dsp_cfg, want_backend) = cfg_arc
-                        .read()
-                        .map(|c| {
-                            (
-                                mic_config_from_broadcast(&c),
-                                AudioBackend::from_config_str(&c.audio_backend),
-                            )
-                        })
-                        .unwrap_or_else(|_| (AudioProcessConfig::default(), active_backend));
-                    if want_backend != active_backend {
-                        active_backend = want_backend;
-                        proc = AudioProcessor::with_backend(SAMPLE_RATE, active_backend);
+                    continue;
+                }
+
+                // Stage 1+2: PipeWire WebRTC AEC3 (`monitor.mode = true`) upstream of DFN3.
+                // Falls back seamlessly to raw `target_mic` if the AEC plugin isn't installed.
+                let mut aec_child = spawn_webrtc_aec_sidecar(&target_mic, &target_spk);
+                let capture_source = if let Some(ref c) = aec_child {
+                    set_tracked_pid(&pids_arc, 2, c.id());
+                    MIC_AEC_SOURCE_NODE.to_string()
+                } else {
+                    set_tracked_pid(&pids_arc, 2, 0);
+                    target_mic.clone()
+                };
+
+                let mut rec = match spawn_pulse_record(&capture_source, MIC_CAPTURE_NODE, 1) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        if let Some(mut c) = aec_child.take() {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                        set_tracked_pid(&pids_arc, 2, 0);
+                        if !sleep_interruptible(&running, Duration::from_millis(500)) {
+                            break;
+                        }
+                        continue;
                     }
-                    let out = proc.process_pcm16(&buf, &dsp_cfg);
-                    if stdin.write_all(&out).is_err() {
-                        break;
-                    }
-                    let _ = stdin.flush();
-                    if let Ok(mut m) = meter_arc.write() {
-                        *m = proc.last_meter.clone();
+                };
+                set_tracked_pid(&pids_arc, 0, rec.id());
+
+                if let Some(mut stdout) = rec.stdout.take() {
+                    while running.load(Ordering::Relaxed) {
+                        if stdout.read_exact(&mut raw_buf).is_err() {
+                            break;
+                        }
+                        bytes_to_f32_into(&raw_buf, &mut mono_f32);
+                        let (dsp_cfg, want_backend) = cfg_arc
+                            .read()
+                            .map(|c| {
+                                (
+                                    mic_config_from_broadcast(&c),
+                                    AudioBackend::from_config_str(&c.audio_backend),
+                                )
+                            })
+                            .unwrap_or_else(|_| (AudioProcessConfig::default(), active_backend));
+                        if want_backend != active_backend {
+                            active_backend = want_backend;
+                            proc = AudioProcessor::with_backend(SAMPLE_RATE, active_backend);
+                        }
+                        proc.process_samples_in_place(&mut mono_f32, &dsp_cfg);
+                        out_queue.push(mono_f32_to_stereo_bytes(&mono_f32));
+                        if let Ok(mut m) = meter_arc.write() {
+                            *m = proc.last_meter.clone();
+                        }
                     }
                 }
+
+                let _ = rec.kill();
+                let _ = rec.wait();
+                set_tracked_pid(&pids_arc, 0, 0);
+                if let Some(mut c) = aec_child.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                set_tracked_pid(&pids_arc, 2, 0);
+                if !running.load(Ordering::Relaxed) {
+                    break;
+                }
+                proc.reset();
+                let _ = sleep_interruptible(&running, Duration::from_millis(120));
             }
 
             running.store(false, Ordering::SeqCst);
+            out_queue.close();
+            if let Ok(pids) = pids_arc.lock() {
+                terminate_pids(&pids);
+            }
             let _ = wd.join();
-            let _ = rec.kill();
-            let _ = rec.wait();
-            let _ = play.kill();
-            let _ = play.wait();
+            let _ = out_worker.join();
             if let Ok(mut slot) = pids_arc.lock() {
                 slot.clear();
             }
-            running.store(false, Ordering::SeqCst);
         });
 
         if let Ok(mut slot) = self.mic_thread.lock() {
@@ -624,10 +1019,7 @@ impl AudioEngine {
         }
         (
             true,
-            format!(
-                "Started virtual microphone from {} ({backend_label})",
-                phys.as_str()
-            ),
+            format!("Started virtual microphone from {phys_display} ({backend_label})"),
         )
     }
 
@@ -661,155 +1053,195 @@ impl AudioEngine {
             .config
             .read()
             .map(|c| AudioBackend::from_config_str(&c.audio_backend))
-            .unwrap_or(AudioBackend::DeepFilterNetPostFilter);
+            .unwrap_or(AudioBackend::DeepFilterNet);
         let spk_backend_label = spk_backend.as_str();
         let running = Arc::clone(&self.spk_running);
         let cfg_arc = Arc::clone(&self.config);
         let meter_arc = Arc::clone(&self.spk_meter);
         let pids_arc = Arc::clone(&self.spk_pids);
-        let phys_name = phys.as_str().to_string();
+        let desired_phys = Arc::new(Mutex::new(phys.as_str().to_string()));
+        let phys_display = phys.as_str().to_string();
         running.store(true, Ordering::SeqCst);
 
         let handle = thread::spawn(move || {
-            // Lazy-allocate stereo neural processors ONLY when speaker effects are actually enabled
-            // so bit-exact stereo passthrough uses 0 MB of extra neural memory.
             let mut active_backend = spk_backend;
             let mut proc_pair: Option<(AudioProcessor, AudioProcessor)> = None;
-            let mut rec = match spawn_pw_cat(PwCatMode::Record, SPK_CAPTURE_NODE, 2) {
-                Ok(c) => c,
-                Err(_) => {
-                    running.store(false, Ordering::SeqCst);
-                    return;
-                }
-            };
-            let mut play = match spawn_pw_cat(PwCatMode::Playback, SPK_PLAYBACK_NODE, 2) {
-                Ok(c) => c,
-                Err(_) => {
-                    let _ = rec.kill();
-                    let _ = rec.wait();
-                    running.store(false, Ordering::SeqCst);
-                    return;
-                }
-            };
-            if let Ok(mut slot) = pids_arc.lock() {
-                *slot = vec![rec.id(), play.id()];
-            }
+            let out_queue = Arc::new(OutputQueue::new());
 
-            link_with_retry(VIRTUAL_SPEAKER_SINK_NAME, SPK_CAPTURE_NODE);
-            link_with_retry(SPK_PLAYBACK_NODE, &phys_name);
-
-            // Independent self-healing & hot-plug watchdog (runs even when idle/suspended)
-            let wd_running = Arc::clone(&running);
-            let wd_cfg = Arc::clone(&cfg_arc);
-            let mut wd_phys = phys_name.clone();
-            let wd = thread::spawn(move || {
-                while sleep_interruptible(&wd_running, Duration::from_secs(2)) {
-                    let is_auto = wd_cfg
-                        .read()
-                        .map(|c| c.speaker.device.is_empty() || c.speaker.device == "auto")
-                        .unwrap_or(true);
-                    if is_auto {
-                        let (_, spks, _, _) = list_audio_devices(false, false);
-                        if let Some(pref) = pick_preferred_physical_device(&spks) {
-                            if pref.name != wd_phys {
-                                PipeWireVirtualManager::unlink_nodes(SPK_PLAYBACK_NODE, &wd_phys);
-                                wd_phys = pref.name.clone();
-                                let _ = PipeWireVirtualManager::link_nodes(SPK_PLAYBACK_NODE, &wd_phys);
+            // Dedicated stereo float32 output worker feeding the active physical speaker/headphones.
+            let out_running = Arc::clone(&running);
+            let out_q_worker = Arc::clone(&out_queue);
+            let out_pids = Arc::clone(&pids_arc);
+            let out_phys = Arc::clone(&desired_phys);
+            let out_worker = thread::spawn(move || {
+                while out_running.load(Ordering::Relaxed) {
+                    let target_sink = out_phys.lock().map(|g| g.clone()).unwrap_or_default();
+                    if target_sink.is_empty() || is_virtual_broadcast_node(&target_sink) {
+                        if !sleep_interruptible(&out_running, Duration::from_millis(500)) {
+                            break;
+                        }
+                        continue;
+                    }
+                    let mut play = match spawn_pulse_playback(&target_sink, SPK_PLAYBACK_NODE, 2) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            if !sleep_interruptible(&out_running, Duration::from_millis(500)) {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+                    set_tracked_pid(&out_pids, 1, play.id());
+                    if let Some(mut stdin) = play.stdin.take() {
+                        while out_running.load(Ordering::Relaxed) {
+                            let Some(payload) = out_q_worker.pop_fresh() else {
+                                break;
+                            };
+                            if stdin.write_all(&payload).is_err() {
+                                break;
                             }
                         }
                     }
-                    let (_, raw_links, _) = run_cmd("pw-link", &["-l"]);
-                    let links = parse_pw_links(&raw_links);
-                    if !is_pw_link_active(VIRTUAL_SPEAKER_SINK_NAME, SPK_CAPTURE_NODE, &links) {
-                        let _ = PipeWireVirtualManager::link_nodes(
-                            VIRTUAL_SPEAKER_SINK_NAME,
-                            SPK_CAPTURE_NODE,
-                        );
+                    let _ = play.kill();
+                    let _ = play.wait();
+                    set_tracked_pid(&out_pids, 1, 0);
+                    if !out_running.load(Ordering::Relaxed) {
+                        break;
                     }
-                    if !is_pw_link_active(SPK_PLAYBACK_NODE, &wd_phys, &links) {
-                        let _ = PipeWireVirtualManager::link_nodes(SPK_PLAYBACK_NODE, &wd_phys);
+                    let _ = sleep_interruptible(&out_running, Duration::from_millis(150));
+                }
+            });
+
+            // Hot-plug watchdog for speaker sink changes (e.g. Headphones <-> Built-in Speakers).
+            let wd_running = Arc::clone(&running);
+            let wd_cfg = Arc::clone(&cfg_arc);
+            let wd_phys = Arc::clone(&desired_phys);
+            let wd_pids = Arc::clone(&pids_arc);
+            let wd = thread::spawn(move || {
+                while sleep_interruptible(&wd_running, Duration::from_secs(2)) {
+                    let configured = wd_cfg
+                        .read()
+                        .map(|c| c.speaker.device.clone())
+                        .unwrap_or_else(|_| "auto".to_string());
+                    let next_dev = if configured.is_empty() || configured == "auto" {
+                        let (_, spks, _, _) = list_audio_devices(false, false);
+                        pick_preferred_physical_device(&spks)
+                            .and_then(|d| PhysicalDevice::try_new(d.name.clone()).ok())
+                            .map(|p| p.as_str().to_string())
+                    } else {
+                        PhysicalDevice::try_new(configured)
+                            .ok()
+                            .map(|p| p.as_str().to_string())
+                    };
+                    if let Some(target) = next_dev {
+                        let switched = if let Ok(mut cur) = wd_phys.lock() {
+                            if *cur != target {
+                                *cur = target;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if switched {
+                            if let Ok(pids) = wd_pids.lock() {
+                                if let Some(&play_pid) = pids.get(1) {
+                                    terminate_pids(&[play_pid]);
+                                }
+                            }
+                        }
                     }
                 }
             });
 
-            let mut buf = [0u8; RNNOISE_FRAME_SAMPLES * 4];
-            let mut left_in = vec![0u8; RNNOISE_FRAME_SAMPLES * 2];
-            let mut right_in = vec![0u8; RNNOISE_FRAME_SAMPLES * 2];
-            let mut stereo_out = vec![0u8; RNNOISE_FRAME_SAMPLES * 4];
+            let monitor_src = format!("{VIRTUAL_SPEAKER_SINK_NAME}.monitor");
+            let mut raw_buf = [0u8; CAPTURE_BLOCK_SAMPLES * 8];
+            let mut left_f32 = [0.0_f32; CAPTURE_BLOCK_SAMPLES];
+            let mut right_f32 = [0.0_f32; CAPTURE_BLOCK_SAMPLES];
 
-            if let (Some(mut stdout), Some(mut stdin)) = (rec.stdout.take(), play.stdin.take()) {
-                let prefill = vec![0u8; RNNOISE_FRAME_SAMPLES * 4 * 3];
-                let _ = stdin.write_all(&prefill);
-                let _ = stdin.flush();
-                while running.load(Ordering::Relaxed) {
-                    if stdout.read_exact(&mut buf).is_err() {
-                        break;
-                    }
-                    let (dsp_cfg, want_backend) = cfg_arc
-                        .read()
-                        .map(|c| {
-                            (
-                                spk_config_from_broadcast(&c),
-                                AudioBackend::from_config_str(&c.audio_backend),
-                            )
-                        })
-                        .unwrap_or_else(|_| (AudioProcessConfig::default(), active_backend));
-
-                    if !dsp_cfg.noise_removal_enabled && !dsp_cfg.room_echo_removal_enabled {
-                        // Release neural models when speaker effects are off (0 MB extra RAM)
-                        if proc_pair.is_some() {
-                            proc_pair = None;
-                        }
-                        // Bit-exact stereo passthrough when speaker effects are off
-                        if stdin.write_all(&buf).is_err() {
+            while running.load(Ordering::Relaxed) {
+                let mut rec = match spawn_pulse_record(&monitor_src, SPK_CAPTURE_NODE, 2) {
+                    Ok(c) => c,
+                    Err(_) => {
+                        if !sleep_interruptible(&running, Duration::from_millis(500)) {
                             break;
                         }
-                        let _ = stdin.flush();
-                        let samples = pcm16_to_f32(&buf);
-                        let (rms_db, peak_db) = compute_rms_db(&samples);
-                        if let Ok(mut m) = meter_arc.write() {
-                            m.input_rms_db = rms_db;
-                            m.output_rms_db = rms_db;
-                            m.input_peak_db = peak_db;
-                            m.output_peak_db = peak_db;
-                            m.noise_reduction_db = 0.0;
-                            m.backend = want_backend.as_str().to_string();
+                        continue;
+                    }
+                };
+                set_tracked_pid(&pids_arc, 0, rec.id());
+
+                if let Some(mut stdout) = rec.stdout.take() {
+                    while running.load(Ordering::Relaxed) {
+                        if stdout.read_exact(&mut raw_buf).is_err() {
+                            break;
                         }
-                    } else {
-                        if proc_pair.is_none() || want_backend != active_backend {
-                            active_backend = want_backend;
-                            proc_pair = Some((
-                                AudioProcessor::with_backend(SAMPLE_RATE, active_backend),
-                                AudioProcessor::with_backend(SAMPLE_RATE, active_backend),
-                            ));
-                        }
-                        if let Some((proc_l, proc_r)) = proc_pair.as_mut() {
-                            deinterleave_stereo_s16(&buf, &mut left_in, &mut right_in);
-                            let left_out = proc_l.process_pcm16(&left_in, &dsp_cfg);
-                            let right_out = proc_r.process_pcm16(&right_in, &dsp_cfg);
-                            interleave_stereo_s16(&left_out, &right_out, &mut stereo_out);
-                            if stdin.write_all(&stereo_out).is_err() {
-                                break;
+                        let (dsp_cfg, want_backend) = cfg_arc
+                            .read()
+                            .map(|c| {
+                                (
+                                    spk_config_from_broadcast(&c),
+                                    AudioBackend::from_config_str(&c.audio_backend),
+                                )
+                            })
+                            .unwrap_or_else(|_| (AudioProcessConfig::default(), active_backend));
+
+                        if !dsp_cfg.noise_removal_enabled && !dsp_cfg.room_echo_removal_enabled {
+                            if proc_pair.is_some() {
+                                proc_pair = None;
                             }
-                            let _ = stdin.flush();
+                            out_queue.push(raw_buf.to_vec());
+                            deinterleave_stereo_f32(&raw_buf, &mut left_f32, &mut right_f32);
+                            let (rms_db, peak_db) = compute_rms_db(&left_f32);
                             if let Ok(mut m) = meter_arc.write() {
-                                *m = proc_l.last_meter.clone();
+                                m.input_rms_db = (rms_db * 10.0).round() / 10.0;
+                                m.output_rms_db = (rms_db * 10.0).round() / 10.0;
+                                m.input_peak_db = (peak_db * 10.0).round() / 10.0;
+                                m.output_peak_db = (peak_db * 10.0).round() / 10.0;
+                                m.noise_reduction_db = 0.0;
+                                m.backend = want_backend.as_str().to_string();
+                            }
+                        } else {
+                            if proc_pair.is_none() || want_backend != active_backend {
+                                active_backend = want_backend;
+                                proc_pair = Some((
+                                    AudioProcessor::with_backend(SAMPLE_RATE, active_backend),
+                                    AudioProcessor::with_backend(SAMPLE_RATE, active_backend),
+                                ));
+                            }
+                            if let Some((proc_l, proc_r)) = proc_pair.as_mut() {
+                                deinterleave_stereo_f32(&raw_buf, &mut left_f32, &mut right_f32);
+                                proc_l.process_samples_in_place(&mut left_f32, &dsp_cfg);
+                                proc_r.process_samples_in_place(&mut right_f32, &dsp_cfg);
+                                out_queue.push(interleave_stereo_f32(&left_f32, &right_f32));
+                                if let Ok(mut m) = meter_arc.write() {
+                                    *m = proc_l.last_meter.clone();
+                                }
                             }
                         }
                     }
                 }
+
+                let _ = rec.kill();
+                let _ = rec.wait();
+                set_tracked_pid(&pids_arc, 0, 0);
+                if !running.load(Ordering::Relaxed) {
+                    break;
+                }
+                let _ = sleep_interruptible(&running, Duration::from_millis(200));
             }
 
             running.store(false, Ordering::SeqCst);
+            out_queue.close();
+            if let Ok(pids) = pids_arc.lock() {
+                terminate_pids(&pids);
+            }
             let _ = wd.join();
-            let _ = rec.kill();
-            let _ = rec.wait();
-            let _ = play.kill();
-            let _ = play.wait();
+            let _ = out_worker.join();
             if let Ok(mut slot) = pids_arc.lock() {
                 slot.clear();
             }
-            running.store(false, Ordering::SeqCst);
         });
 
         if let Ok(mut slot) = self.spk_thread.lock() {
@@ -817,10 +1249,7 @@ impl AudioEngine {
         }
         (
             true,
-            format!(
-                "Started virtual speakers -> {} ({spk_backend_label})",
-                phys.as_str()
-            ),
+            format!("Started virtual speakers -> {phys_display} ({spk_backend_label})"),
         )
     }
 
@@ -847,7 +1276,7 @@ impl AudioEngine {
                     AudioBackend::from_config_str(&c.audio_backend),
                 )
             })
-            .unwrap_or_else(|_| (AudioProcessConfig::default(), AudioBackend::DeepFilterNetPostFilter));
+            .unwrap_or_else(|_| (AudioProcessConfig::default(), AudioBackend::DeepFilterNet));
         let mut proc = AudioProcessor::with_backend(SAMPLE_RATE, backend);
         let mut processed = Vec::with_capacity(raw.len());
         for chunk in raw.chunks(RNNOISE_FRAME_SAMPLES * 2) {
@@ -946,7 +1375,7 @@ mod tests {
 
     #[test]
     fn bridge_names_stereo_roundtrip_and_device_preference() {
-        // Internal pw-cat bridge streams must never trip the virtual-node anti-loop guard
+        // Internal capture/playback stream names must never trip the virtual-node anti-loop guard
         for name in [
             MIC_CAPTURE_NODE,
             MIC_PLAYBACK_NODE,
@@ -980,7 +1409,7 @@ mod tests {
             "alsa_output.pci.HiFi__Headphones__sink"
         );
 
-        // Stereo s16 deinterleave -> interleave must be bit-exact
+        // Stereo s16 & f32 deinterleave -> interleave must be exact
         let orig: Vec<u8> = (0..64u8).collect();
         let mut left = vec![0u8; 32];
         let mut right = vec![0u8; 32];
@@ -988,6 +1417,15 @@ mod tests {
         deinterleave_stereo_s16(&orig, &mut left, &mut right);
         interleave_stereo_s16(&left, &right, &mut roundtrip);
         assert_eq!(roundtrip, orig);
+
+        let mono = [0.25_f32, -0.5_f32, 0.75_f32, -1.0_f32];
+        let stereo_bytes = mono_f32_to_stereo_bytes(&mono);
+        let mut lf = [0.0_f32; 4];
+        let mut rf = [0.0_f32; 4];
+        deinterleave_stereo_f32(&stereo_bytes, &mut lf, &mut rf);
+        assert_eq!(lf, mono);
+        assert_eq!(rf, mono);
+        assert_eq!(interleave_stereo_f32(&lf, &rf), stereo_bytes);
 
         // Smart mic auto-switching: built-in Mic1 when headphones unplugged, Mic2 when plugged
         let mics = vec![
@@ -1004,5 +1442,17 @@ mod tests {
             pick_preferred_physical_mic(&mics, &spks_plugged).unwrap().name,
             "alsa_input.pci.HiFi__Mic2__source"
         );
+    }
+
+    #[test]
+    fn output_queue_drops_oldest_when_full_and_closes_cleanly() {
+        let q = OutputQueue::new();
+        for i in 0..(OUTPUT_QUEUE_MAX_CHUNKS + 4) {
+            q.push(vec![i as u8]);
+        }
+        // Oldest 4 dropped, so first popped should be 4
+        assert_eq!(q.pop_fresh().unwrap(), vec![4u8]);
+        q.close();
+        assert!(q.pop_fresh().is_none());
     }
 }

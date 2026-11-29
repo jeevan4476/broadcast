@@ -149,6 +149,7 @@ pub fn parse_pactl_short(output: &str, kind: &str, default_name: &str) -> Vec<Au
         let is_virtual = low.contains("nv_broadcast")
             || low.contains("nvbroadcast")
             || low.contains("nvidia_broadcast")
+            || low.contains("nvb_aec")
             || low.contains("effect_output");
 
         devices.push(AudioDevice {
