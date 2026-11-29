@@ -56,18 +56,19 @@ impl AudioBackend {
         }
     }
 
-    /// Resolve runtime `BroadcastConfig.audio_backend` (where `"auto"` selects DeepFilterNet3).
+    /// Resolve runtime `BroadcastConfig.audio_backend` (where `"auto"` selects DeepFilterNet3 + post-filter).
     pub fn from_config_str(name: &str) -> Self {
         match name.trim().to_ascii_lowercase().as_str() {
-            "" | "auto" | "deepfilternet" | "deepfilternet3" | "dfn3" | "deep_filter" => {
-                Self::DeepFilterNet
+            "" | "auto" | "deepfilternet" | "deepfilternet3" | "dfn3" | "deep_filter"
+            | "deepfilternet_pf" | "dfn3_pf" | "deepfilternet3_pf" => {
+                Self::DeepFilterNetPostFilter
             }
-            "deepfilternet_pf" | "dfn3_pf" | "deepfilternet3_pf" => Self::DeepFilterNetPostFilter,
+            "deepfilternet_raw" | "dfn3_raw" => Self::DeepFilterNet,
             "pyrnnoise" | "nnnoiseless" | "rnnoise" | "rnnoise_ladspa" | "webrtc_aec" => {
                 Self::Nnnoiseless
             }
             "dsp" | "wiener" | "ffmpeg_afftdn" => Self::Dsp,
-            _ => Self::DeepFilterNet,
+            _ => Self::DeepFilterNetPostFilter,
         }
     }
 

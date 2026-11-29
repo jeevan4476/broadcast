@@ -431,7 +431,7 @@ impl AudioEngine {
         self.config
             .read()
             .map(|c| AudioBackend::from_config_str(&c.audio_backend).as_str())
-            .unwrap_or("deepfilternet3")
+            .unwrap_or("deepfilternet3_pf")
     }
 
     pub fn mic_meter(&self) -> AudioMeterReading {
@@ -502,7 +502,7 @@ impl AudioEngine {
             .config
             .read()
             .map(|c| AudioBackend::from_config_str(&c.audio_backend))
-            .unwrap_or(AudioBackend::DeepFilterNet);
+            .unwrap_or(AudioBackend::DeepFilterNetPostFilter);
         let backend_label = backend.as_str();
         let running = Arc::clone(&self.mic_running);
         let cfg_arc = Arc::clone(&self.config);
@@ -661,7 +661,7 @@ impl AudioEngine {
             .config
             .read()
             .map(|c| AudioBackend::from_config_str(&c.audio_backend))
-            .unwrap_or(AudioBackend::DeepFilterNet);
+            .unwrap_or(AudioBackend::DeepFilterNetPostFilter);
         let spk_backend_label = spk_backend.as_str();
         let running = Arc::clone(&self.spk_running);
         let cfg_arc = Arc::clone(&self.config);
@@ -847,7 +847,7 @@ impl AudioEngine {
                     AudioBackend::from_config_str(&c.audio_backend),
                 )
             })
-            .unwrap_or_else(|_| (AudioProcessConfig::default(), AudioBackend::DeepFilterNet));
+            .unwrap_or_else(|_| (AudioProcessConfig::default(), AudioBackend::DeepFilterNetPostFilter));
         let mut proc = AudioProcessor::with_backend(SAMPLE_RATE, backend);
         let mut processed = Vec::with_capacity(raw.len());
         for chunk in raw.chunks(RNNOISE_FRAME_SAMPLES * 2) {
