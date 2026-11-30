@@ -560,15 +560,19 @@ mod tests {
 42\talsa_input.pci-0000_00_1f.3.HiFi__Mic1__source\tPipeWire\ts32le 2ch 48000Hz\tRUNNING
 43\talsa_input.pci-0000_00_1f.3.HiFi__Mic2__source\tPipeWire\ts24-32le 2ch 48000Hz\tSUSPENDED
 99\tnv_broadcast_mic\tPipeWire\ts16le 1ch 48000Hz\tIDLE
+100\tnvb_aec_source\tPipeWire\tfloat32le 1ch 48000Hz\tSUSPENDED
 101\talsa_output.pci.monitor\tPipeWire\ts32le 2ch 48000Hz\tIDLE
 ";
         let devs = parse_pactl_short(sample, "microphone", "alsa_input.pci-0000_00_1f.3.HiFi__Mic1__source");
-        assert_eq!(devs.len(), 4);
+        assert_eq!(devs.len(), 5);
         assert!(devs[0].is_default);
         assert!(!devs[0].is_virtual);
         assert_eq!(devs[0].description, "Built-in Laptop Microphone");
         assert_eq!(devs[1].description, "Headset / Stereo Microphone (3.5mm)");
         assert!(devs[2].is_virtual);
-        assert!(devs[3].is_monitor);
+        assert!(devs[3].is_virtual);
+        assert!(!devs[3].is_monitor);
+        assert!(devs[4].is_monitor);
+        assert!(!devs[4].is_virtual);
     }
 }

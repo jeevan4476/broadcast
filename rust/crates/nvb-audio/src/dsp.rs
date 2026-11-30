@@ -785,13 +785,13 @@ impl AudioProcessor {
         // Fast zero-allocation path when input is an exact multiple of 480 samples (e.g. 10 ms or 20 ms)
         // and no partial remainder is buffered.
         if work.len() >= RNNOISE_FRAME_SAMPLES
-            && work.len() % RNNOISE_FRAME_SAMPLES == 0
+            && work.len().is_multiple_of(RNNOISE_FRAME_SAMPLES)
             && self.rn_in_buf.is_empty()
             && self.rn_out_buf.is_empty()
         {
             let mut prob_sum = 0.0_f64;
             let mut prob_cnt = 0u32;
-            for frame in work.chunks_exact_mut(RNNOISE_FRAME_SAMPLES) {
+            for frame in work.as_chunks_mut::<RNNOISE_FRAME_SAMPLES>().0 {
                 if let Some(in_slice) = self.df_in.as_slice_mut() {
                     in_slice.copy_from_slice(frame);
                 }
@@ -1591,5 +1591,220 @@ mod tests {
             max_peak_db < -1.5,
             "AGC headroom guard failed: peak clipped to {max_peak_db:.2} dBFS"
         );
+    }
+
+    #[test]
+    fn studio_voice_3band_eq_shapes_spectrum_and_respects_profiles() {
+        let measure_tone_gain_db = |profile: &str, freq_hz: f64| -> f64 {
+            let mut eq = StudioVoiceEq::new(SAMPLE_RATE);
+            let n = 4800usize; // 100 ms steady state
+            let mut buf: Vec<f32> = (0..n)
+                .map(|i| (0.20 * (2.0 * PI * freq_hz * i as f64 / f64::from(SAMPLE_RATE)).sin()) as f32)
+                .collect();
+            let (in_rms, _) = compute_rms_db(&buf[2400..]);
+            eq.process_in_place(&mut buf, profile);
+            let (out_rms, _) = compute_rms_db(&buf[2400..]);
+            out_rms - in_rms
+        };
+
+        // Default profile: cuts 280 Hz room mud (~-2.5 dB), boosts 3.2 kHz presence (~+3.5 dB) & 7 kHz air (~+2.5 dB),
+        // while high_shelf keeps 280 Hz untouched (~0 dB) and lifts 16 kHz full shelf (~+2.5 dB).
+        let def_280 = measure_tone_gain_db("default", 280.0);
+        let def_3200 = measure_tone_gain_db("default", 3200.0);
+        let def_7000 = measure_tone_gain_db("default", 7000.0);
+        let def_16000 = measure_tone_gain_db("default", 16000.0);
+        assert!(def_280 < -1.5 && def_280 > -3.5, "default 280 Hz gain={def_280:.2} dB");
+        assert!(def_3200 > 2.5 && def_3200 < 4.5, "default 3.2 kHz gain={def_3200:.2} dB");
+        assert!(def_7000 > 1.2 && def_7000 < 3.5, "default 7 kHz gain={def_7000:.2} dB");
+        assert!(def_16000 > 2.2 && def_16000 < 4.0, "default 16 kHz shelf gain={def_16000:.2} dB");
+
+        // Direct high_shelf isolation: neutral (<0.1 dB) at 280 Hz, +3.5 dB at 16 kHz
+        let mut shelf = BiquadSection::high_shelf(SAMPLE_RATE, 7000.0, 0.7, 3.5);
+        let mut lo_probe: Vec<f32> = (0..4800)
+            .map(|i| (0.20 * (2.0 * PI * 280.0 * i as f64 / f64::from(SAMPLE_RATE)).sin()) as f32)
+            .collect();
+        let (lo_in, _) = compute_rms_db(&lo_probe[2400..]);
+        for s in &mut lo_probe {
+            *s = shelf.tick(f64::from(*s)) as f32;
+        }
+        let (lo_out, _) = compute_rms_db(&lo_probe[2400..]);
+        assert!((lo_out - lo_in).abs() < 0.15, "high_shelf should leave 280 Hz flat: delta={:.2}", lo_out - lo_in);
+        shelf.reset();
+        let mut hi_probe: Vec<f32> = (0..4800)
+            .map(|i| (0.20 * (2.0 * PI * 16000.0 * i as f64 / f64::from(SAMPLE_RATE)).sin()) as f32)
+            .collect();
+        let (hi_in, _) = compute_rms_db(&hi_probe[2400..]);
+        for s in &mut hi_probe {
+            *s = shelf.tick(f64::from(*s)) as f32;
+        }
+        let (hi_out, _) = compute_rms_db(&hi_probe[2400..]);
+        assert!((hi_out - hi_in - 3.45).abs() < 0.35, "high_shelf 16 kHz gain={:.2} dB", hi_out - hi_in);
+
+        // Warm boosts low-mids (220 Hz); bright cuts 280 Hz deeper; full cuts 260 Hz (~-1.5 dB) & lifts 3.2 kHz
+        let warm_220 = measure_tone_gain_db("warm", 220.0);
+        let bright_280 = measure_tone_gain_db("bright", 280.0);
+        let bright_3200 = measure_tone_gain_db("bright", 3200.0);
+        let full_260 = measure_tone_gain_db("full", 260.0);
+        let full_3200 = measure_tone_gain_db("full", 3200.0);
+        assert!(warm_220 > 0.8, "warm 220 Hz should boost, got {warm_220:.2} dB");
+        assert!(bright_280 < def_280 - 0.5, "bright should cut 280 Hz deeper than default");
+        assert!(bright_3200 > def_3200 + 0.5, "bright 3.2 kHz should exceed default");
+        assert!(full_260 < -0.8 && full_260 > -2.3, "full 260 Hz cut={full_260:.2} dB");
+        assert!(full_3200 > 2.5, "full 3.2 kHz should boost presence, got {full_3200:.2} dB");
+
+        // Empty slice & reset() restore deterministic initial filter trajectory
+        let mut eq = StudioVoiceEq::new(SAMPLE_RATE);
+        let mut empty: [f32; 0] = [];
+        eq.process_in_place(&mut empty, "default");
+        let probe: Vec<f32> = (0..480)
+            .map(|i| (0.15 * (2.0 * PI * 1000.0 * i as f64 / f64::from(SAMPLE_RATE)).sin()) as f32)
+            .collect();
+        let mut run1 = probe.clone();
+        eq.process_in_place(&mut run1, "default");
+        eq.reset();
+        let mut run2 = probe;
+        eq.process_in_place(&mut run2, "default");
+        assert_eq!(run1, run2);
+
+        // Studio Voice must NOT force STFT room_echo_removal when room_echo_removal_enabled is false
+        // (verified on neural backend: echo=false differs cleanly from echo=true and avoids STFT OLA suppression)
+        let mut proc_no_echo = AudioProcessor::with_backend(SAMPLE_RATE, AudioBackend::Nnnoiseless);
+        let mut proc_with_echo = AudioProcessor::with_backend(SAMPLE_RATE, AudioBackend::Nnnoiseless);
+        let speech_pcm = generate_sample_clip("fan", SAMPLE_RATE, 0.5);
+        let speech = pcm16_to_f32(&speech_pcm);
+        let sv_no_echo = AudioProcessConfig {
+            highpass_enabled: false,
+            noise_removal_enabled: false,
+            room_echo_removal_enabled: false,
+            studio_voice_enabled: true,
+            studio_voice_profile: "default".to_string(),
+            noise_gate_enabled: false,
+            auto_gain_enabled: false,
+            ..AudioProcessConfig::default()
+        };
+        let sv_with_echo = AudioProcessConfig {
+            room_echo_removal_enabled: true,
+            room_echo_removal_strength: 0.7,
+            ..sv_no_echo.clone()
+        };
+        let out_no_echo = proc_no_echo.process_samples(&speech, &sv_no_echo);
+        let out_with_echo = proc_with_echo.process_samples(&speech, &sv_with_echo);
+        let diff_rms = compute_rms_db(
+            &out_no_echo
+                .iter()
+                .zip(out_with_echo.iter())
+                .map(|(a, b)| a - b)
+                .collect::<Vec<_>>(),
+        )
+        .0;
+        assert!(
+            diff_rms > -40.0,
+            "room_echo_removal=false should stay distinct from room_echo_removal=true (diff_rms={diff_rms:.1} dB)"
+        );
+    }
+
+    #[test]
+    fn dfn3_20ms_fast_path_continuous_and_agc2_leveling_compression() {
+        // 1. AudioBackend::from_config_str resolution
+        assert_eq!(AudioBackend::from_config_str("auto"), AudioBackend::DeepFilterNet);
+        assert_eq!(AudioBackend::from_config_str("deepfilternet_pf"), AudioBackend::DeepFilterNetPostFilter);
+        assert_eq!(AudioBackend::from_config_str("pyrnnoise"), AudioBackend::Nnnoiseless);
+        assert_eq!(AudioBackend::from_config_str("dsp"), AudioBackend::Dsp);
+        assert_eq!(AudioBackend::from_config_str("unknown_backend"), AudioBackend::DeepFilterNet);
+
+        // 2. DFN3 960-sample (20 ms) fast path preserves harmonic speech cleanly without hard-zero chops
+        let mut proc = AudioProcessor::with_backend(SAMPLE_RATE, AudioBackend::DeepFilterNet);
+        let cfg = AudioProcessConfig {
+            highpass_enabled: true,
+            highpass_hz: 85.0,
+            noise_removal_enabled: true,
+            noise_removal_strength: 1.0,
+            room_echo_removal_enabled: false,
+            studio_voice_enabled: true,
+            studio_voice_profile: "default".to_string(),
+            noise_gate_enabled: false,
+            auto_gain_enabled: true,
+            auto_gain_target_db: -18.0,
+            ..AudioProcessConfig::default()
+        };
+        let clip_pcm = generate_sample_clip("fan", SAMPLE_RATE, 1.5);
+        let clip_f32 = pcm16_to_f32(&clip_pcm);
+        let mut out_all = Vec::with_capacity(clip_f32.len());
+        let block_len = RNNOISE_FRAME_SAMPLES * 2;
+        let mut max_speech_prob = 0.0_f64;
+        for chunk in clip_f32.chunks_exact(block_len) {
+            let mut block = chunk.to_vec();
+            proc.process_samples_in_place(&mut block, &cfg);
+            max_speech_prob = max_speech_prob.max(proc.last_meter.speech_prob);
+            out_all.extend_from_slice(&block);
+        }
+        let (out_rms, _) = compute_rms_db(&out_all[block_len * 10..]);
+        assert!(out_rms > -32.0, "DFN3 continuous 20 ms path should preserve speech: out_rms={out_rms:.1} dB");
+        assert!(max_speech_prob > 0.45, "DFN3 should report elevated speech_prob on active speech: {max_speech_prob:.2}");
+        proc.reset();
+        assert_eq!(proc.vad_hold_frames, 0);
+        assert_eq!(proc.last_speech_prob, 0.0);
+
+        // Low-level pure noise drops speech_prob back down after hold expires
+        let noise_pcm = generate_sample_clip("pure_noise", SAMPLE_RATE, 0.8);
+        let noise_f32 = pcm16_to_f32(&noise_pcm);
+        for chunk in noise_f32.chunks_exact(block_len) {
+            let mut block = chunk.to_vec();
+            proc.process_samples_in_place(&mut block, &cfg);
+        }
+        assert!(
+            proc.last_meter.speech_prob < 0.35,
+            "pure noise should keep speech_prob low: {:.2}",
+            proc.last_meter.speech_prob
+        );
+
+        // 3. AGC2: boosts quiet speech upward, compresses loud speech (< unity), and relaxes on silence
+        let agc_cfg = AudioProcessConfig {
+            highpass_enabled: false,
+            noise_removal_enabled: false,
+            room_echo_removal_enabled: false,
+            studio_voice_enabled: false,
+            noise_gate_enabled: false,
+            auto_gain_enabled: true,
+            auto_gain_target_db: -18.0,
+            ..AudioProcessConfig::default()
+        };
+        // Quiet -29 dBFS tone -> boosted toward -18 dBFS
+        let mut quiet_proc = AudioProcessor::with_backend(SAMPLE_RATE, AudioBackend::Dsp);
+        let quiet_tone: Vec<f32> = (0..960)
+            .map(|i| (0.05 * (2.0 * PI * 400.0 * i as f64 / f64::from(SAMPLE_RATE)).sin()) as f32)
+            .collect();
+        let (q_in_rms, _) = compute_rms_db(&quiet_tone);
+        let mut q_out = Vec::new();
+        for _ in 0..25 {
+            q_out = quiet_proc.process_samples(&quiet_tone, &agc_cfg);
+        }
+        let (q_out_rms, _) = compute_rms_db(&q_out);
+        assert!(
+            q_out_rms > q_in_rms + 4.0,
+            "AGC2 should boost quiet speech: in={q_in_rms:.1} dB out={q_out_rms:.1} dB"
+        );
+
+        // Loud -10 dBFS tone -> attenuated by 2.5:1 compressor + downward leveling
+        let mut loud_proc = AudioProcessor::with_backend(SAMPLE_RATE, AudioBackend::Dsp);
+        let loud_tone: Vec<f32> = (0..960)
+            .map(|i| (0.45 * (2.0 * PI * 400.0 * i as f64 / f64::from(SAMPLE_RATE)).sin()) as f32)
+            .collect();
+        let (l_in_rms, _) = compute_rms_db(&loud_tone);
+        let mut l_out = Vec::new();
+        for _ in 0..25 {
+            l_out = loud_proc.process_samples(&loud_tone, &agc_cfg);
+        }
+        let (l_out_rms, _) = compute_rms_db(&l_out);
+        assert!(
+            l_out_rms < l_in_rms - 3.0,
+            "AGC2 should compress/attenuate loud speech: in={l_in_rms:.1} dB out={l_out_rms:.1} dB"
+        );
+
+        // Silence (-60 dBFS) -> speech_weight <= 0.02, relaxes toward unity without pumping up
+        let silence_tone = vec![0.001_f32; 960];
+        let s_out = quiet_proc.process_samples(&silence_tone, &agc_cfg);
+        let (s_out_rms, _) = compute_rms_db(&s_out);
+        assert!(s_out_rms < -48.0, "AGC2 must not pump silence: {s_out_rms:.1} dB");
     }
 }

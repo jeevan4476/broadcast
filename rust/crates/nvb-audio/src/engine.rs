@@ -1454,5 +1454,68 @@ mod tests {
         assert_eq!(q.pop_fresh().unwrap(), vec![4u8]);
         q.close();
         assert!(q.pop_fresh().is_none());
+        // Pushing after close is ignored
+        q.push(vec![99u8]);
+        assert!(q.pop_fresh().is_none());
+    }
+
+    #[test]
+    fn engine_helpers_and_stopped_state_contracts() {
+        // bytes_to_f32_into decodes little-endian float32 cleanly
+        let vals = [0.25_f32, -0.75_f32];
+        let mut raw = Vec::new();
+        for v in vals {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut decoded = [0.0_f32; 2];
+        bytes_to_f32_into(&raw, &mut decoded);
+        assert_eq!(decoded, vals);
+
+        // set_tracked_pid resizes slots deterministically, terminate_pids ignores 0
+        let pids = Mutex::new(Vec::new());
+        set_tracked_pid(&pids, 2, 4242);
+        assert_eq!(*pids.lock().unwrap(), vec![0, 0, 4242]);
+        terminate_pids(&[0]);
+
+        // sleep_interruptible exits immediately when running is false
+        let running = AtomicBool::new(false);
+        assert!(!sleep_interruptible(&running, Duration::from_secs(5)));
+
+        // Empty mic/speaker rejects AEC sidecar spawn safely
+        assert!(spawn_webrtc_aec_sidecar("", "alsa_output.test").is_none());
+        assert!(spawn_webrtc_aec_sidecar("alsa_input.test", "").is_none());
+
+        // Bluetooth/USB default mic takes precedence over wired headset detection
+        let mics = vec![
+            mk_dev("alsa_input.pci.HiFi__Headset__source", false, false),
+            mk_dev("bluez_input.00_11_22_33_44_55.0", true, false),
+        ];
+        let spks = vec![mk_dev("alsa_output.pci.HiFi__Headphones__sink", true, false)];
+        assert_eq!(
+            pick_preferred_physical_mic(&mics, &spks).unwrap().name,
+            "bluez_input.00_11_22_33_44_55.0"
+        );
+
+        // Config mapping & stopped AudioEngine meter reporting
+        let mut cfg = BroadcastConfig {
+            audio_backend: "pyrnnoise".to_string(),
+            ..Default::default()
+        };
+        cfg.microphone.effects.studio_voice.enabled = true;
+        cfg.microphone.effects.studio_voice.mic_profile = "bright".to_string();
+        cfg.speaker.effects.speaker_noise_removal.enabled = true;
+        let mic_cfg = mic_config_from_broadcast(&cfg);
+        assert!(mic_cfg.studio_voice_enabled);
+        assert_eq!(mic_cfg.studio_voice_profile, "bright");
+        let spk_cfg = spk_config_from_broadcast(&cfg);
+        assert!(spk_cfg.noise_removal_enabled);
+        assert!(!spk_cfg.auto_gain_enabled);
+
+        let engine = AudioEngine::new(Arc::new(RwLock::new(cfg)));
+        assert!(!engine.mic_running());
+        assert!(!engine.speaker_running());
+        assert_eq!(engine.active_backend(), "nnnoiseless");
+        assert_eq!(engine.mic_meter().backend, "nnnoiseless");
+        assert_eq!(engine.speaker_meter().backend, "nnnoiseless");
     }
 }
