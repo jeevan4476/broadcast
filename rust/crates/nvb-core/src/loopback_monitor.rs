@@ -32,7 +32,8 @@ pub fn list_loopback_consumers(
         return Vec::new();
     }
 
-    let target: PathBuf = fs::canonicalize(device_path).unwrap_or_else(|_| PathBuf::from(device_path));
+    let target: PathBuf =
+        fs::canonicalize(device_path).unwrap_or_else(|_| PathBuf::from(device_path));
     let raw_target = Path::new(device_path);
     let self_pid = process::id();
 
@@ -133,8 +134,16 @@ mod tests {
                 comm: "discord".to_string()
             }]
         );
-        assert!(has_external_consumers("/dev/video10", Some(&exclude), &root));
-        assert!(!has_external_consumers("/dev/video99", Some(&exclude), &root));
+        assert!(has_external_consumers(
+            "/dev/video10",
+            Some(&exclude),
+            &root
+        ));
+        assert!(!has_external_consumers(
+            "/dev/video99",
+            Some(&exclude),
+            &root
+        ));
 
         let _ = fs::remove_dir_all(&root);
     }

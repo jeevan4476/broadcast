@@ -25,7 +25,10 @@ use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{compute_rms_db, f32_to_pcm16, pcm16_to_f32, AudioMeterReading, RNNOISE_FRAME_SAMPLES, SAMPLE_RATE};
+use crate::{
+    compute_rms_db, f32_to_pcm16, pcm16_to_f32, AudioMeterReading, RNNOISE_FRAME_SAMPLES,
+    SAMPLE_RATE,
+};
 
 const STFT_FRAME_SIZE: usize = 512;
 const STFT_HOP_SIZE: usize = STFT_FRAME_SIZE / 2;
@@ -155,7 +158,8 @@ impl AudioProcessConfig {
                 .or_else(|| effects.get("speaker_noise_removal"))
                 .and_then(Value::as_object)
             {
-                cfg.noise_removal_enabled = nr.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                cfg.noise_removal_enabled =
+                    nr.get("enabled").and_then(Value::as_bool).unwrap_or(false);
                 cfg.noise_removal_strength = nr
                     .get("strength")
                     .and_then(Value::as_f64)
@@ -167,7 +171,10 @@ impl AudioProcessConfig {
                 .or_else(|| effects.get("speaker_echo_removal"))
                 .and_then(Value::as_object)
             {
-                cfg.room_echo_removal_enabled = echo.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                cfg.room_echo_removal_enabled = echo
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 cfg.room_echo_removal_strength = echo
                     .get("strength")
                     .and_then(Value::as_f64)
@@ -175,7 +182,8 @@ impl AudioProcessConfig {
                     .clamp(0.0, 1.0);
             }
             if let Some(sv) = effects.get("studio_voice").and_then(Value::as_object) {
-                cfg.studio_voice_enabled = sv.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                cfg.studio_voice_enabled =
+                    sv.get("enabled").and_then(Value::as_bool).unwrap_or(false);
                 if let Some(p) = sv.get("micProfile").and_then(Value::as_str) {
                     cfg.studio_voice_profile = p.to_string();
                 }
@@ -490,7 +498,8 @@ impl AudioProcessor {
                     // (which slams Tensor::zero across frames whenever lsnr dips below -10 dB,
                     // audibly chopping soft syllables and word edges). Running full ERB+DF
                     // continuously matches DeepFilterNet3's torchDF streaming ONNX behavior.
-                    let mut rp = RuntimeParams::default_with_ch(1).with_thresholds(-100.0, 100.0, 100.0);
+                    let mut rp =
+                        RuntimeParams::default_with_ch(1).with_thresholds(-100.0, 100.0, 100.0);
                     if df_post_filter {
                         rp = rp.with_post_filter(0.02);
                     }
@@ -642,7 +651,8 @@ impl AudioProcessor {
         // 1. High-pass rumble filter
         if cfg.highpass_enabled {
             let cutoff = cfg.highpass_hz.clamp(20.0, 300.0);
-            self.highpass.process_in_place(work, cutoff, self.sample_rate);
+            self.highpass
+                .process_in_place(work, cutoff, self.sample_rate);
         }
 
         // 2. Neural Noise Removal (DeepFilterNet3 or RNNoise) + optional STFT Room Echo Removal
@@ -685,7 +695,11 @@ impl AudioProcessor {
             let prev_gate = self.gate_gain;
             // DeepFilterNet3 already drops true silence to ~-80 dBFS natively; keep its gate floor
             // gentle (0.35 = -9 dB) so soft mid-sentence syllables never chop out.
-            let closed_floor = if self.dfnet.is_some() && nr_on { 0.35 } else { 0.04 };
+            let closed_floor = if self.dfnet.is_some() && nr_on {
+                0.35
+            } else {
+                0.04
+            };
             let target_gate = if gate_open { 1.0 } else { closed_floor };
             let coeff = if target_gate > prev_gate { 0.45 } else { 0.08 };
             self.gate_gain = prev_gate + coeff * (target_gate - prev_gate);
@@ -899,7 +913,11 @@ impl AudioProcessor {
                 1.0_f32
             };
             let prev_atten = self.rn_atten_gain;
-            let atten_coeff = if target_atten > prev_atten { 0.65_f32 } else { 0.40_f32 };
+            let atten_coeff = if target_atten > prev_atten {
+                0.65_f32
+            } else {
+                0.40_f32
+            };
             self.rn_atten_gain = prev_atten + atten_coeff * (target_atten - prev_atten);
             let atten_step = (self.rn_atten_gain - prev_atten) / RNNOISE_FRAME_SAMPLES as f32;
 
@@ -948,7 +966,11 @@ impl AudioProcessor {
                 1.0_f32
             };
             let prev_atten = self.rn_atten_gain;
-            let atten_coeff = if target_atten > prev_atten { 0.65_f32 } else { 0.40_f32 };
+            let atten_coeff = if target_atten > prev_atten {
+                0.65_f32
+            } else {
+                0.40_f32
+            };
             self.rn_atten_gain = prev_atten + atten_coeff * (target_atten - prev_atten);
             let atten_step = (self.rn_atten_gain - prev_atten) / RNNOISE_FRAME_SAMPLES as f32;
             for (i, &den) in self.rn_frame_out.iter().enumerate() {
@@ -1108,7 +1130,9 @@ pub fn build_ffmpeg_audio_filter(cfg: &AudioProcessConfig) -> String {
     }
     if cfg.room_echo_removal_enabled {
         let thresh = -48.0 + 14.0 * cfg.room_echo_removal_strength.clamp(0.0, 1.0);
-        filters.push(format!("agate=threshold={thresh:.1}dB:ratio=3:attack=8:release=140"));
+        filters.push(format!(
+            "agate=threshold={thresh:.1}dB:ratio=3:attack=8:release=140"
+        ));
     }
     if cfg.studio_voice_enabled {
         let eq = match cfg.studio_voice_profile.as_str() {
@@ -1118,7 +1142,8 @@ pub fn build_ffmpeg_audio_filter(cfg: &AudioProcessConfig) -> String {
             _ => "equalizer=f=180:t=q:w=1.0:g=2.0,equalizer=f=3500:t=q:w=1.2:g=2.0",
         };
         filters.push(eq.to_string());
-        filters.push("acompressor=threshold=-20dB:ratio=3:attack=6:release=80:makeup=3".to_string());
+        filters
+            .push("acompressor=threshold=-20dB:ratio=3:attack=6:release=80:makeup=3".to_string());
     }
     if cfg.noise_gate_enabled && !cfg.room_echo_removal_enabled {
         filters.push(format!(
@@ -1172,7 +1197,10 @@ pub fn read_wav_mono16(path: &Path) -> io::Result<(Vec<u8>, u32)> {
     file.read_to_end(&mut data)?;
 
     if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid WAV header"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid WAV header",
+        ));
     }
 
     let mut pos = 12usize;
@@ -1183,22 +1211,15 @@ pub fn read_wav_mono16(path: &Path) -> io::Result<(Vec<u8>, u32)> {
 
     while pos + 8 <= data.len() {
         let chunk_id = &data[pos..pos + 4];
-        let chunk_size = u32::from_le_bytes([
-            data[pos + 4],
-            data[pos + 5],
-            data[pos + 6],
-            data[pos + 7],
-        ]) as usize;
+        let chunk_size =
+            u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                as usize;
         pos += 8;
         let end = (pos + chunk_size).min(data.len());
         if chunk_id == b"fmt " && end >= pos + 16 {
             channels = u16::from_le_bytes([data[pos + 2], data[pos + 3]]);
-            sample_rate = u32::from_le_bytes([
-                data[pos + 4],
-                data[pos + 5],
-                data[pos + 6],
-                data[pos + 7],
-            ]);
+            sample_rate =
+                u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]);
             bits_per_sample = u16::from_le_bytes([data[pos + 14], data[pos + 15]]);
         } else if chunk_id == b"data" {
             pcm_slice = Some(&data[pos..end]);
@@ -1531,7 +1552,9 @@ mod tests {
         let mut rng = 0x9e37_79b9_7f4a_7c15_u64;
         let mut raw_samples = Vec::with_capacity(SAMPLE_RATE as usize);
         for _ in 0..(SAMPLE_RATE as usize) {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             let u = ((rng >> 33) as f64) / (u32::MAX as f64) - 0.5;
             raw_samples.push((u * 0.12) as f32);
         }
@@ -1599,7 +1622,9 @@ mod tests {
             let mut eq = StudioVoiceEq::new(SAMPLE_RATE);
             let n = 4800usize; // 100 ms steady state
             let mut buf: Vec<f32> = (0..n)
-                .map(|i| (0.20 * (2.0 * PI * freq_hz * i as f64 / f64::from(SAMPLE_RATE)).sin()) as f32)
+                .map(|i| {
+                    (0.20 * (2.0 * PI * freq_hz * i as f64 / f64::from(SAMPLE_RATE)).sin()) as f32
+                })
                 .collect();
             let (in_rms, _) = compute_rms_db(&buf[2400..]);
             eq.process_in_place(&mut buf, profile);
@@ -1613,10 +1638,22 @@ mod tests {
         let def_3200 = measure_tone_gain_db("default", 3200.0);
         let def_7000 = measure_tone_gain_db("default", 7000.0);
         let def_16000 = measure_tone_gain_db("default", 16000.0);
-        assert!(def_280 < -1.5 && def_280 > -3.5, "default 280 Hz gain={def_280:.2} dB");
-        assert!(def_3200 > 2.5 && def_3200 < 4.5, "default 3.2 kHz gain={def_3200:.2} dB");
-        assert!(def_7000 > 1.2 && def_7000 < 3.5, "default 7 kHz gain={def_7000:.2} dB");
-        assert!(def_16000 > 2.2 && def_16000 < 4.0, "default 16 kHz shelf gain={def_16000:.2} dB");
+        assert!(
+            def_280 < -1.5 && def_280 > -3.5,
+            "default 280 Hz gain={def_280:.2} dB"
+        );
+        assert!(
+            def_3200 > 2.5 && def_3200 < 4.5,
+            "default 3.2 kHz gain={def_3200:.2} dB"
+        );
+        assert!(
+            def_7000 > 1.2 && def_7000 < 3.5,
+            "default 7 kHz gain={def_7000:.2} dB"
+        );
+        assert!(
+            def_16000 > 2.2 && def_16000 < 4.0,
+            "default 16 kHz shelf gain={def_16000:.2} dB"
+        );
 
         // Direct high_shelf isolation: neutral (<0.1 dB) at 280 Hz, +3.5 dB at 16 kHz
         let mut shelf = BiquadSection::high_shelf(SAMPLE_RATE, 7000.0, 0.7, 3.5);
@@ -1628,7 +1665,11 @@ mod tests {
             *s = shelf.tick(f64::from(*s)) as f32;
         }
         let (lo_out, _) = compute_rms_db(&lo_probe[2400..]);
-        assert!((lo_out - lo_in).abs() < 0.15, "high_shelf should leave 280 Hz flat: delta={:.2}", lo_out - lo_in);
+        assert!(
+            (lo_out - lo_in).abs() < 0.15,
+            "high_shelf should leave 280 Hz flat: delta={:.2}",
+            lo_out - lo_in
+        );
         shelf.reset();
         let mut hi_probe: Vec<f32> = (0..4800)
             .map(|i| (0.20 * (2.0 * PI * 16000.0 * i as f64 / f64::from(SAMPLE_RATE)).sin()) as f32)
@@ -1638,7 +1679,11 @@ mod tests {
             *s = shelf.tick(f64::from(*s)) as f32;
         }
         let (hi_out, _) = compute_rms_db(&hi_probe[2400..]);
-        assert!((hi_out - hi_in - 3.45).abs() < 0.35, "high_shelf 16 kHz gain={:.2} dB", hi_out - hi_in);
+        assert!(
+            (hi_out - hi_in - 3.45).abs() < 0.35,
+            "high_shelf 16 kHz gain={:.2} dB",
+            hi_out - hi_in
+        );
 
         // Warm boosts low-mids (220 Hz); bright cuts 280 Hz deeper; full cuts 260 Hz (~-1.5 dB) & lifts 3.2 kHz
         let warm_220 = measure_tone_gain_db("warm", 220.0);
@@ -1646,11 +1691,26 @@ mod tests {
         let bright_3200 = measure_tone_gain_db("bright", 3200.0);
         let full_260 = measure_tone_gain_db("full", 260.0);
         let full_3200 = measure_tone_gain_db("full", 3200.0);
-        assert!(warm_220 > 0.8, "warm 220 Hz should boost, got {warm_220:.2} dB");
-        assert!(bright_280 < def_280 - 0.5, "bright should cut 280 Hz deeper than default");
-        assert!(bright_3200 > def_3200 + 0.5, "bright 3.2 kHz should exceed default");
-        assert!(full_260 < -0.8 && full_260 > -2.3, "full 260 Hz cut={full_260:.2} dB");
-        assert!(full_3200 > 2.5, "full 3.2 kHz should boost presence, got {full_3200:.2} dB");
+        assert!(
+            warm_220 > 0.8,
+            "warm 220 Hz should boost, got {warm_220:.2} dB"
+        );
+        assert!(
+            bright_280 < def_280 - 0.5,
+            "bright should cut 280 Hz deeper than default"
+        );
+        assert!(
+            bright_3200 > def_3200 + 0.5,
+            "bright 3.2 kHz should exceed default"
+        );
+        assert!(
+            full_260 < -0.8 && full_260 > -2.3,
+            "full 260 Hz cut={full_260:.2} dB"
+        );
+        assert!(
+            full_3200 > 2.5,
+            "full 3.2 kHz should boost presence, got {full_3200:.2} dB"
+        );
 
         // Empty slice & reset() restore deterministic initial filter trajectory
         let mut eq = StudioVoiceEq::new(SAMPLE_RATE);
@@ -1669,7 +1729,8 @@ mod tests {
         // Studio Voice must NOT force STFT room_echo_removal when room_echo_removal_enabled is false
         // (verified on neural backend: echo=false differs cleanly from echo=true and avoids STFT OLA suppression)
         let mut proc_no_echo = AudioProcessor::with_backend(SAMPLE_RATE, AudioBackend::Nnnoiseless);
-        let mut proc_with_echo = AudioProcessor::with_backend(SAMPLE_RATE, AudioBackend::Nnnoiseless);
+        let mut proc_with_echo =
+            AudioProcessor::with_backend(SAMPLE_RATE, AudioBackend::Nnnoiseless);
         let speech_pcm = generate_sample_clip("fan", SAMPLE_RATE, 0.5);
         let speech = pcm16_to_f32(&speech_pcm);
         let sv_no_echo = AudioProcessConfig {
@@ -1706,11 +1767,23 @@ mod tests {
     #[test]
     fn dfn3_20ms_fast_path_continuous_and_agc2_leveling_compression() {
         // 1. AudioBackend::from_config_str resolution
-        assert_eq!(AudioBackend::from_config_str("auto"), AudioBackend::DeepFilterNet);
-        assert_eq!(AudioBackend::from_config_str("deepfilternet_pf"), AudioBackend::DeepFilterNetPostFilter);
-        assert_eq!(AudioBackend::from_config_str("pyrnnoise"), AudioBackend::Nnnoiseless);
+        assert_eq!(
+            AudioBackend::from_config_str("auto"),
+            AudioBackend::DeepFilterNet
+        );
+        assert_eq!(
+            AudioBackend::from_config_str("deepfilternet_pf"),
+            AudioBackend::DeepFilterNetPostFilter
+        );
+        assert_eq!(
+            AudioBackend::from_config_str("pyrnnoise"),
+            AudioBackend::Nnnoiseless
+        );
         assert_eq!(AudioBackend::from_config_str("dsp"), AudioBackend::Dsp);
-        assert_eq!(AudioBackend::from_config_str("unknown_backend"), AudioBackend::DeepFilterNet);
+        assert_eq!(
+            AudioBackend::from_config_str("unknown_backend"),
+            AudioBackend::DeepFilterNet
+        );
 
         // 2. DFN3 960-sample (20 ms) fast path preserves harmonic speech cleanly without hard-zero chops
         let mut proc = AudioProcessor::with_backend(SAMPLE_RATE, AudioBackend::DeepFilterNet);
@@ -1739,8 +1812,14 @@ mod tests {
             out_all.extend_from_slice(&block);
         }
         let (out_rms, _) = compute_rms_db(&out_all[block_len * 10..]);
-        assert!(out_rms > -32.0, "DFN3 continuous 20 ms path should preserve speech: out_rms={out_rms:.1} dB");
-        assert!(max_speech_prob > 0.45, "DFN3 should report elevated speech_prob on active speech: {max_speech_prob:.2}");
+        assert!(
+            out_rms > -32.0,
+            "DFN3 continuous 20 ms path should preserve speech: out_rms={out_rms:.1} dB"
+        );
+        assert!(
+            max_speech_prob > 0.45,
+            "DFN3 should report elevated speech_prob on active speech: {max_speech_prob:.2}"
+        );
         proc.reset();
         assert_eq!(proc.vad_hold_frames, 0);
         assert_eq!(proc.last_speech_prob, 0.0);
@@ -1805,6 +1884,9 @@ mod tests {
         let silence_tone = vec![0.001_f32; 960];
         let s_out = quiet_proc.process_samples(&silence_tone, &agc_cfg);
         let (s_out_rms, _) = compute_rms_db(&s_out);
-        assert!(s_out_rms < -48.0, "AGC2 must not pump silence: {s_out_rms:.1} dB");
+        assert!(
+            s_out_rms < -48.0,
+            "AGC2 must not pump silence: {s_out_rms:.1} dB"
+        );
     }
 }

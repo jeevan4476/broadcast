@@ -70,8 +70,9 @@ impl RgbFrame {
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
         }
-        let img = image::RgbImage::from_raw(self.width as u32, self.height as u32, self.data.clone())
-            .ok_or_else(|| "invalid RGB buffer dimensions".to_string())?;
+        let img =
+            image::RgbImage::from_raw(self.width as u32, self.height as u32, self.data.clone())
+                .ok_or_else(|| "invalid RGB buffer dimensions".to_string())?;
         img.save(path).map_err(|e| e.to_string())
     }
 
@@ -155,7 +156,10 @@ impl CameraEffectsConfig {
             return cfg;
         };
         cfg.mirror = obj.get("mirror").and_then(Value::as_bool).unwrap_or(false);
-        cfg.split_preview = obj.get("split_preview").and_then(Value::as_bool).unwrap_or(false);
+        cfg.split_preview = obj
+            .get("split_preview")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         if let Some(p) = obj.get("split_position").and_then(Value::as_f64) {
             cfg.split_position = (p as f32).clamp(0.05, 0.95);
         }
@@ -469,7 +473,9 @@ impl PortraitSegmenter {
         // 1. Try RTX CUDA first unless CPU was explicitly requested
         if matches!(preferred, "auto" | "rvm_cuda" | "onnx_cuda") {
             if let Ok(builder) = Session::builder(ort_env) {
-                if let Ok(mut builder) = builder.with_execution_providers([ep::CUDA::default().build().error_on_failure()]) {
+                if let Ok(mut builder) = builder
+                    .with_execution_providers([ep::CUDA::default().build().error_on_failure()])
+                {
                     if let Ok(sess) = builder.commit_from_file(&rvm_path) {
                         self.session = Some(sess);
                         self.backend_name = "rvm_cuda";
@@ -480,7 +486,10 @@ impl PortraitSegmenter {
         }
 
         // 2. Fall back to ONNX Runtime CPU Execution Provider
-        if matches!(preferred, "auto" | "rvm_cpu" | "onnx_cpu" | "rvm_cuda" | "onnx_cuda") {
+        if matches!(
+            preferred,
+            "auto" | "rvm_cpu" | "onnx_cpu" | "rvm_cuda" | "onnx_cuda"
+        ) {
             if let Ok(builder) = Session::builder(ort_env) {
                 if let Ok(mut builder) = builder.with_intra_threads(4) {
                     if let Ok(sess) = builder.commit_from_file(&rvm_path) {
@@ -497,12 +506,21 @@ impl PortraitSegmenter {
     }
 
     /// Compute an `H x W` float32 alpha matte in `[0.0, 1.0]`.
-    pub fn segment_alpha(&mut self, frame: &RgbFrame, face: Option<FaceBox>, quality: &str) -> Vec<f32> {
+    pub fn segment_alpha(
+        &mut self,
+        frame: &RgbFrame,
+        face: Option<FaceBox>,
+        quality: &str,
+    ) -> Vec<f32> {
         let w = frame.width;
         let h = frame.height;
 
         if let Some(ref mut sess) = self.session {
-            let tw = if quality == "quality" { 640usize } else { 480usize };
+            let tw = if quality == "quality" {
+                640usize
+            } else {
+                480usize
+            };
             let th = (((tw * h) / w.max(1)) / 16 * 16).max(160);
             let dr_val: f32 = if self.backend_name == "rvm_cuda" && quality == "quality" {
                 0.6
@@ -553,10 +571,14 @@ impl PortraitSegmenter {
             }
 
             let src_res = Tensor::from_array(([1usize, 3, th, tw], self.input_nchw_buf.clone()));
-            let r1_res = Tensor::from_array((self.rvm_state.r[0].0.clone(), self.rvm_state.r[0].1.clone()));
-            let r2_res = Tensor::from_array((self.rvm_state.r[1].0.clone(), self.rvm_state.r[1].1.clone()));
-            let r3_res = Tensor::from_array((self.rvm_state.r[2].0.clone(), self.rvm_state.r[2].1.clone()));
-            let r4_res = Tensor::from_array((self.rvm_state.r[3].0.clone(), self.rvm_state.r[3].1.clone()));
+            let r1_res =
+                Tensor::from_array((self.rvm_state.r[0].0.clone(), self.rvm_state.r[0].1.clone()));
+            let r2_res =
+                Tensor::from_array((self.rvm_state.r[1].0.clone(), self.rvm_state.r[1].1.clone()));
+            let r3_res =
+                Tensor::from_array((self.rvm_state.r[2].0.clone(), self.rvm_state.r[2].1.clone()));
+            let r4_res =
+                Tensor::from_array((self.rvm_state.r[3].0.clone(), self.rvm_state.r[3].1.clone()));
             let dr_res = Tensor::from_array(([1usize], vec![dr_val]));
 
             if let (Ok(src), Ok(r1i), Ok(r2i), Ok(r3i), Ok(r4i), Ok(dr)) =
@@ -616,7 +638,8 @@ impl PortraitSegmenter {
 
         for py in 0..sh {
             for px in 0..sw {
-                let d_head = ((px as f32 - hx) / head_rx).powi(2) + ((py as f32 - hy) / head_ry).powi(2);
+                let d_head =
+                    ((px as f32 - hx) / head_rx).powi(2) + ((py as f32 - hy) / head_ry).powi(2);
                 let d_sh = ((px as f32 - hx) / sh_rx).powi(2) + ((py as f32 - sy) / sh_ry).powi(2);
                 let d = d_head.min(d_sh);
                 let a = (1.0 - (d - 0.85) / 0.30).clamp(0.0, 1.0);
@@ -826,8 +849,10 @@ fn alpha_blend_in_place(fg: &mut RgbFrame, bg: &RgbFrame, alpha: &[f32]) {
         let inv = 256 - a;
         let p = i * 3;
         fg.data[p] = ((u16::from(fg.data[p]) * a + u16::from(bg.data[p]) * inv) >> 8) as u8;
-        fg.data[p + 1] = ((u16::from(fg.data[p + 1]) * a + u16::from(bg.data[p + 1]) * inv) >> 8) as u8;
-        fg.data[p + 2] = ((u16::from(fg.data[p + 2]) * a + u16::from(bg.data[p + 2]) * inv) >> 8) as u8;
+        fg.data[p + 1] =
+            ((u16::from(fg.data[p + 1]) * a + u16::from(bg.data[p + 1]) * inv) >> 8) as u8;
+        fg.data[p + 2] =
+            ((u16::from(fg.data[p + 2]) * a + u16::from(bg.data[p + 2]) * inv) >> 8) as u8;
     }
 }
 
@@ -949,7 +974,8 @@ impl VideoEffectsPipeline {
                     let av = (af.clamp(0.0, 1.0) * 256.0) as u16;
                     let inv = 256 - av;
                     let p = i * 3;
-                    work.data[p] = ((u16::from(work.data[p]) * av + u16::from(rgb[0]) * inv) >> 8) as u8;
+                    work.data[p] =
+                        ((u16::from(work.data[p]) * av + u16::from(rgb[0]) * inv) >> 8) as u8;
                     work.data[p + 1] =
                         ((u16::from(work.data[p + 1]) * av + u16::from(rgb[1]) * inv) >> 8) as u8;
                     work.data[p + 2] =
@@ -986,7 +1012,13 @@ impl VideoEffectsPipeline {
         work
     }
 
-    fn get_replacement_bg(&mut self, image_path: &str, preset: &str, w: usize, h: usize) -> RgbFrame {
+    fn get_replacement_bg(
+        &mut self,
+        image_path: &str,
+        preset: &str,
+        w: usize,
+        h: usize,
+    ) -> RgbFrame {
         let key = (image_path.to_string(), preset.to_string(), w, h);
         if self.cached_bg_key.as_ref() == Some(&key) {
             if let Some(ref bg) = self.cached_bg {
@@ -1068,7 +1100,8 @@ impl VideoEffectsPipeline {
                     let a_u16 = (eff_a * 256.0) as u16;
                     let inv_u16 = 256 - a_u16;
                     for c in 0..3 {
-                        out[p + c] = ((u16::from(out[p + c]) * a_u16 + u16::from(prev[p + c]) * inv_u16)
+                        out[p + c] = ((u16::from(out[p + c]) * a_u16
+                            + u16::from(prev[p + c]) * inv_u16)
                             >> 8) as u8;
                     }
                 }

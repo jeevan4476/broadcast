@@ -1,0 +1,542 @@
+{
+ "doctor": [],
+ "status": [],
+ "devices": [
+  {
+   "flag": "--all",
+   "short": [],
+   "takes": 0,
+   "choices": null,
+   "type": null
+  }
+ ],
+ "effects": [],
+ "download-models": [],
+ "mic": [
+  {
+   "flag": "--device",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "str"
+  },
+  {
+   "flag": "--backend",
+   "short": [],
+   "takes": 1,
+   "choices": [
+    "auto",
+    "pyrnnoise",
+    "deepfilternet",
+    "rnnoise_ladspa",
+    "webrtc_aec",
+    "ffmpeg_afftdn",
+    "dsp"
+   ],
+   "type": null
+  },
+  {
+   "flag": "--noise-removal",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--noise-strength",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "float"
+  },
+  {
+   "flag": "--echo-removal",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--echo-strength",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "float"
+  },
+  {
+   "flag": "--studio-voice",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--mic-profile",
+   "short": [],
+   "takes": 1,
+   "choices": [
+    "default",
+    "bright",
+    "full",
+    "warm"
+   ],
+   "type": null
+  },
+  {
+   "flag": "--highpass",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--highpass-hz",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "int"
+  },
+  {
+   "flag": "--noise-gate",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--auto-gain",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  }
+ ],
+ "speaker": [
+  {
+   "flag": "--device",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "str"
+  },
+  {
+   "flag": "--noise-removal",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--noise-strength",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "float"
+  },
+  {
+   "flag": "--echo-removal",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--echo-strength",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "float"
+  }
+ ],
+ "camera": [
+  {
+   "flag": "--device",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "str"
+  },
+  {
+   "flag": "--output-device",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "str"
+  },
+  {
+   "flag": "--width",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "int"
+  },
+  {
+   "flag": "--height",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "int"
+  },
+  {
+   "flag": "--fps",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "int"
+  },
+  {
+   "flag": "--mirror",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--split",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--on-demand",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--idle-timeout",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "float"
+  },
+  {
+   "flag": "--blur",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--blur-strength",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "float"
+  },
+  {
+   "flag": "--blur-mode",
+   "short": [],
+   "takes": 1,
+   "choices": [
+    "performance",
+    "quality"
+   ],
+   "type": null
+  },
+  {
+   "flag": "--replace",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--replace-image",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "str"
+  },
+  {
+   "flag": "--replace-preset",
+   "short": [],
+   "takes": 1,
+   "choices": [
+    "studio_dark",
+    "office_blur",
+    "neon_green",
+    "soft_daylight"
+   ],
+   "type": null
+  },
+  {
+   "flag": "--remove",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--auto-frame",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--zoom",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "float"
+  },
+  {
+   "flag": "--eye-contact",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--eye-contact-strength",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "float"
+  },
+  {
+   "flag": "--look-away",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--denoise",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--key-light",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--warmth",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "float"
+  },
+  {
+   "flag": "--vignette",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  },
+  {
+   "flag": "--vignette-strength",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "float"
+  },
+  {
+   "flag": "--face-tracking",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "_parse_bool"
+  }
+ ],
+ "v4l2": [
+  {
+   "flag": "--device",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "str"
+  },
+  {
+   "flag": "--set",
+   "short": [],
+   "takes": 2,
+   "choices": null,
+   "type": null
+  }
+ ],
+ "start": [
+  {
+   "flag": "--mic",
+   "short": [],
+   "takes": 0,
+   "choices": null,
+   "type": null
+  },
+  {
+   "flag": "--speaker",
+   "short": [],
+   "takes": 0,
+   "choices": null,
+   "type": null
+  },
+  {
+   "flag": "--camera",
+   "short": [],
+   "takes": 0,
+   "choices": null,
+   "type": null
+  },
+  {
+   "flag": "--all",
+   "short": [],
+   "takes": 0,
+   "choices": null,
+   "type": null
+  },
+  {
+   "flag": "--duration",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "float"
+  }
+ ],
+ "stop": [],
+ "test-mic": [
+  {
+   "flag": "--seconds",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "float"
+  },
+  {
+   "flag": "--play",
+   "short": [],
+   "takes": 1,
+   "choices": [
+    "none",
+    "raw",
+    "processed",
+    "both"
+   ],
+   "type": null
+  }
+ ],
+ "process-file": [
+  {
+   "positional": "input"
+  },
+  {
+   "flag": "--output",
+   "short": [
+    "-o"
+   ],
+   "takes": 1,
+   "choices": null,
+   "type": "str"
+  },
+  {
+   "flag": "--no-audio",
+   "short": [],
+   "takes": 0,
+   "choices": null,
+   "type": null
+  },
+  {
+   "flag": "--no-video",
+   "short": [],
+   "takes": 0,
+   "choices": null,
+   "type": null
+  }
+ ],
+ "install-filter": [
+  {
+   "flag": "--backend",
+   "short": [],
+   "takes": 1,
+   "choices": [
+    "auto",
+    "webrtc_aec",
+    "rnnoise_ladspa",
+    "deepfilternet"
+   ],
+   "type": null
+  },
+  {
+   "flag": "--dry-run",
+   "short": [],
+   "takes": 0,
+   "choices": null,
+   "type": null
+  }
+ ],
+ "install-deps": [
+  {
+   "flag": "--print-only",
+   "short": [],
+   "takes": 0,
+   "choices": null,
+   "type": null
+  }
+ ],
+ "gui": [
+  {
+   "flag": "--tab",
+   "short": [],
+   "takes": 1,
+   "choices": [
+    "mic",
+    "speakers",
+    "camera",
+    "files",
+    "settings"
+   ],
+   "type": null
+  },
+  {
+   "flag": "--gtk",
+   "short": [],
+   "takes": 0,
+   "choices": null,
+   "type": null
+  }
+ ],
+ "serve": [
+  {
+   "flag": "--host",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": null
+  },
+  {
+   "flag": "--port",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": "int"
+  },
+  {
+   "flag": "--token",
+   "short": [],
+   "takes": 1,
+   "choices": null,
+   "type": null
+  },
+  {
+   "flag": "--autostart",
+   "short": [],
+   "takes": 0,
+   "choices": null,
+   "type": null
+  },
+  {
+   "flag": "--daemon-file",
+   "short": [],
+   "takes": 0,
+   "choices": null,
+   "type": null
+  }
+ ]
+}

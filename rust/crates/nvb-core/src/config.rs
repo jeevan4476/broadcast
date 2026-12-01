@@ -32,12 +32,8 @@ pub const SEGMENTATION_BACKENDS: &[&str] = &[
 
 pub const STUDIO_VOICE_PROFILES: &[&str] = &["default", "bright", "full", "warm"];
 pub const BLUR_MODES: &[&str] = &["performance", "quality"];
-pub const BG_REPLACE_PRESETS: &[&str] = &[
-    "studio_dark",
-    "office_blur",
-    "neon_green",
-    "soft_daylight",
-];
+pub const BG_REPLACE_PRESETS: &[&str] =
+    &["studio_dark", "office_blur", "neon_green", "soft_daylight"];
 
 /// Canonical mutual-exclusion groups matching NVIDIA Broadcast v2.3.0.
 pub const INCOMPATIBLE_GROUPS: &[&[&str]] = &[
@@ -559,8 +555,7 @@ impl BroadcastConfig {
                     cfg.camera.split_preview = value_to_bool(v, false);
                 }
                 if let Some(v) = cam.get("split_position") {
-                    cfg.camera.split_position =
-                        clamp_float(value_to_f64(v, 0.5), 0.05, 0.95, 0.5);
+                    cfg.camera.split_position = clamp_float(value_to_f64(v, 0.5), 0.05, 0.95, 0.5);
                 }
                 if let Some(v) = cam.get("on_demand") {
                     cfg.camera.on_demand = if v.is_null() {
@@ -570,14 +565,11 @@ impl BroadcastConfig {
                     };
                 }
                 if let Some(v) = cam.get("idle_timeout_sec") {
-                    cfg.camera.idle_timeout_sec =
-                        clamp_float(value_to_f64(v, 3.0), 0.5, 60.0, 3.0);
+                    cfg.camera.idle_timeout_sec = clamp_float(value_to_f64(v, 3.0), 0.5, 60.0, 3.0);
                 }
                 if let Some(ctrls) = cam.get("v4l2_controls").and_then(Value::as_object) {
-                    cfg.camera.v4l2_controls = ctrls
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
+                    cfg.camera.v4l2_controls =
+                        ctrls.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 }
                 if let Some(effs) = cam.get("effects").and_then(Value::as_object) {
                     Self::merge_camera_effects(&mut cfg.camera.effects, effs);
@@ -772,7 +764,8 @@ impl BroadcastConfig {
             1.0,
             0.5,
         );
-        if !STUDIO_VOICE_PROFILES.contains(&self.microphone.effects.studio_voice.mic_profile.as_str())
+        if !STUDIO_VOICE_PROFILES
+            .contains(&self.microphone.effects.studio_voice.mic_profile.as_str())
         {
             self.microphone.effects.studio_voice.mic_profile = "default".to_string();
         }
@@ -790,12 +783,8 @@ impl BroadcastConfig {
             0.5,
         );
 
-        self.camera.effects.background_blur.strength = clamp_float(
-            self.camera.effects.background_blur.strength,
-            0.0,
-            1.0,
-            0.7,
-        );
+        self.camera.effects.background_blur.strength =
+            clamp_float(self.camera.effects.background_blur.strength, 0.0, 1.0, 0.7);
         if !BLUR_MODES.contains(&self.camera.effects.background_blur.mode.as_str()) {
             self.camera.effects.background_blur.mode = "quality".to_string();
         }
@@ -812,12 +801,8 @@ impl BroadcastConfig {
             1.0,
             0.6,
         );
-        self.camera.effects.virtual_key_light.warmth = clamp_float(
-            self.camera.effects.virtual_key_light.warmth,
-            0.0,
-            1.0,
-            0.5,
-        );
+        self.camera.effects.virtual_key_light.warmth =
+            clamp_float(self.camera.effects.virtual_key_light.warmth, 0.0, 1.0, 0.5);
         self.camera.effects.virtual_key_light.intensity = clamp_float(
             self.camera.effects.virtual_key_light.intensity,
             0.0,
@@ -833,7 +818,9 @@ impl BroadcastConfig {
             "noise_removal" => Some(&mut self.microphone.effects.noise_removal.enabled),
             "room_echo_removal" => Some(&mut self.microphone.effects.room_echo_removal.enabled),
             "studio_voice" => Some(&mut self.microphone.effects.studio_voice.enabled),
-            "speaker_noise_removal" => Some(&mut self.speaker.effects.speaker_noise_removal.enabled),
+            "speaker_noise_removal" => {
+                Some(&mut self.speaker.effects.speaker_noise_removal.enabled)
+            }
             "speaker_echo_removal" => Some(&mut self.speaker.effects.speaker_echo_removal.enabled),
             "background_blur" => Some(&mut self.camera.effects.background_blur.enabled),
             "background_replace" => Some(&mut self.camera.effects.background_replace.enabled),
@@ -909,8 +896,7 @@ impl BroadcastConfig {
                 }
                 "background_replace" => {
                     if let Some(v) = p.get("imagePath") {
-                        self.camera.effects.background_replace.image_path =
-                            value_to_string(v, "");
+                        self.camera.effects.background_replace.image_path = value_to_string(v, "");
                     }
                     if let Some(s) = p.get("preset").and_then(Value::as_str) {
                         if BG_REPLACE_PRESETS.contains(&s) {
@@ -1130,10 +1116,7 @@ mod tests {
 
     #[test]
     fn atomic_save_and_reload_roundtrip() {
-        let dir = std::env::temp_dir().join(format!(
-            "nvb-core-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("nvb-core-test-{}", std::process::id()));
         let path = dir.join("config.json");
         let mut cfg = BroadcastConfig::default();
         cfg.set_effect("studio_voice", Some(true), None, true);

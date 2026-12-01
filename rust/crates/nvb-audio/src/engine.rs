@@ -150,7 +150,10 @@ impl PipeWireVirtualManager {
         let _ = run_cmd("pactl", &["set-sink-mute", VIRTUAL_MIC_SINK_NAME, "0"]);
         let _ = run_cmd("pactl", &["set-sink-volume", VIRTUAL_MIC_SINK_NAME, "100%"]);
         let _ = run_cmd("pactl", &["set-source-mute", VIRTUAL_MIC_SOURCE_NAME, "0"]);
-        let _ = run_cmd("pactl", &["set-source-volume", VIRTUAL_MIC_SOURCE_NAME, "100%"]);
+        let _ = run_cmd(
+            "pactl",
+            &["set-source-volume", VIRTUAL_MIC_SOURCE_NAME, "100%"],
+        );
         Ok(())
     }
 
@@ -208,7 +211,9 @@ impl PipeWireVirtualManager {
         let in_ports: Vec<String> = in_raw.lines().map(|l| l.trim().to_string()).collect();
         let pairs = select_port_pairs(src_node, dst_node, &out_ports, &in_ports, "", "");
         if pairs.is_empty() {
-            return Err(format!("No matching PipeWire ports for {src_node} -> {dst_node}"));
+            return Err(format!(
+                "No matching PipeWire ports for {src_node} -> {dst_node}"
+            ));
         }
         for (sp, dp) in pairs {
             let _ = run_cmd("pw-link", &[&sp, &dp]);
@@ -220,7 +225,10 @@ impl PipeWireVirtualManager {
         if enable {
             let (ok, _, err) = run_cmd("pactl", &["set-default-source", VIRTUAL_MIC_SOURCE_NAME]);
             if ok {
-                (true, "Set NVIDIA Broadcast (Microphone) as default".to_string())
+                (
+                    true,
+                    "Set NVIDIA Broadcast (Microphone) as default".to_string(),
+                )
             } else {
                 (false, format!("Failed setting default mic: {err}"))
             }
@@ -229,7 +237,10 @@ impl PipeWireVirtualManager {
             if let Some(phys) = pick_preferred_physical_device(&mics) {
                 let (ok, _, err) = run_cmd("pactl", &["set-default-source", &phys.name]);
                 if ok {
-                    (true, format!("Restored default microphone to {}", phys.description))
+                    (
+                        true,
+                        format!("Restored default microphone to {}", phys.description),
+                    )
                 } else {
                     (false, format!("Failed restoring default mic: {err}"))
                 }
@@ -243,7 +254,10 @@ impl PipeWireVirtualManager {
         if enable {
             let (ok, _, err) = run_cmd("pactl", &["set-default-sink", VIRTUAL_SPEAKER_SINK_NAME]);
             if ok {
-                (true, "Set NVIDIA Broadcast (Speakers) as default".to_string())
+                (
+                    true,
+                    "Set NVIDIA Broadcast (Speakers) as default".to_string(),
+                )
             } else {
                 (false, format!("Failed setting default speaker: {err}"))
             }
@@ -252,7 +266,10 @@ impl PipeWireVirtualManager {
             if let Some(phys) = pick_preferred_physical_device(&spks) {
                 let (ok, _, err) = run_cmd("pactl", &["set-default-sink", &phys.name]);
                 if ok {
-                    (true, format!("Restored default speaker to {}", phys.description))
+                    (
+                        true,
+                        format!("Restored default speaker to {}", phys.description),
+                    )
                 } else {
                     (false, format!("Failed restoring default speaker: {err}"))
                 }
@@ -418,7 +435,8 @@ context.modules = [
         aec_src = MIC_AEC_SOURCE_NODE,
     );
 
-    let conf_path = std::env::temp_dir().join(format!("nvb-webrtc-aec-{}.conf", std::process::id()));
+    let conf_path =
+        std::env::temp_dir().join(format!("nvb-webrtc-aec-{}.conf", std::process::id()));
     if fs::write(&conf_path, conf).is_err() {
         return None;
     }
@@ -446,7 +464,13 @@ context.modules = [
 }
 
 fn spawn_pulse_record(device: &str, stream_name: &str, channels: u32) -> Result<Child, String> {
-    let args = build_pulse_record_args(device, stream_name, SAMPLE_RATE, channels, CAPTURE_LATENCY_MS);
+    let args = build_pulse_record_args(
+        device,
+        stream_name,
+        SAMPLE_RATE,
+        channels,
+        CAPTURE_LATENCY_MS,
+    );
     Command::new(&args[0])
         .args(&args[1..])
         .stdin(Stdio::null())
@@ -457,7 +481,13 @@ fn spawn_pulse_record(device: &str, stream_name: &str, channels: u32) -> Result<
 }
 
 fn spawn_pulse_playback(device: &str, stream_name: &str, channels: u32) -> Result<Child, String> {
-    let args = build_pulse_playback_args(device, stream_name, SAMPLE_RATE, channels, PLAYBACK_LATENCY_MS);
+    let args = build_pulse_playback_args(
+        device,
+        stream_name,
+        SAMPLE_RATE,
+        channels,
+        PLAYBACK_LATENCY_MS,
+    );
     Command::new(&args[0])
         .args(&args[1..])
         .stdin(Stdio::piped())
@@ -590,7 +620,7 @@ fn interleave_stereo_s16(left: &[u8], right: &[u8], out: &mut [u8]) {
     }
 }
 
-fn mic_config_from_broadcast(cfg: &BroadcastConfig) -> AudioProcessConfig {
+pub(crate) fn mic_config_from_broadcast(cfg: &BroadcastConfig) -> AudioProcessConfig {
     let mic = &cfg.microphone;
     AudioProcessConfig {
         highpass_enabled: mic.highpass_enabled,
@@ -624,6 +654,17 @@ fn spk_config_from_broadcast(cfg: &BroadcastConfig) -> AudioProcessConfig {
         auto_gain_enabled: false,
         auto_gain_target_db: -16.0,
     }
+}
+
+/// Resolve the configured mic (`"auto"` or a device name) to a verified physical source.
+pub(crate) fn resolve_physical_mic_named(configured: &str) -> Result<PhysicalDevice, String> {
+    if configured != "auto" && !configured.is_empty() {
+        return PhysicalDevice::try_new(configured.to_string()).map_err(|e| e.to_string());
+    }
+    let (mics, spks, _, _) = list_audio_devices(false, false);
+    let chosen = pick_preferred_physical_mic(&mics, &spks)
+        .ok_or_else(|| "No physical microphone detected".to_string())?;
+    PhysicalDevice::try_new(chosen.name.clone()).map_err(|e| e.to_string())
 }
 
 fn pick_preferred_physical_device(devs: &[AudioDevice]) -> Option<&AudioDevice> {
@@ -661,10 +702,9 @@ fn pick_preferred_physical_mic<'a>(
         .iter()
         .any(|s| !s.is_virtual && s.name.contains("HiFi__Headphones"));
     if wired_hp_plugged {
-        if let Some(hs) = mics
-            .iter()
-            .find(|d| !d.is_virtual && (d.name.contains("HiFi__Headset") || d.name.contains("HiFi__Mic2")))
-        {
+        if let Some(hs) = mics.iter().find(|d| {
+            !d.is_virtual && (d.name.contains("HiFi__Headset") || d.name.contains("HiFi__Mic2"))
+        }) {
             return Some(hs);
         }
     } else if let Some(builtin) = mics
@@ -765,13 +805,7 @@ impl AudioEngine {
             .read()
             .map(|c| c.microphone.device.clone())
             .unwrap_or_else(|_| "auto".to_string());
-        if configured != "auto" && !configured.is_empty() {
-            return PhysicalDevice::try_new(configured).map_err(|e| e.to_string());
-        }
-        let (mics, spks, _, _) = list_audio_devices(false, false);
-        let chosen = pick_preferred_physical_mic(&mics, &spks)
-            .ok_or_else(|| "No physical microphone detected".to_string())?;
-        PhysicalDevice::try_new(chosen.name.clone()).map_err(|e| e.to_string())
+        resolve_physical_mic_named(&configured)
     }
 
     fn resolve_physical_speaker(&self) -> Result<PhysicalDevice, String> {
@@ -832,15 +866,16 @@ impl AudioEngine {
             let out_pids = Arc::clone(&pids_arc);
             let out_worker = thread::spawn(move || {
                 while out_running.load(Ordering::Relaxed) {
-                    let mut play = match spawn_pulse_playback(VIRTUAL_MIC_SINK_NAME, MIC_PLAYBACK_NODE, 2) {
-                        Ok(c) => c,
-                        Err(_) => {
-                            if !sleep_interruptible(&out_running, Duration::from_millis(500)) {
-                                break;
+                    let mut play =
+                        match spawn_pulse_playback(VIRTUAL_MIC_SINK_NAME, MIC_PLAYBACK_NODE, 2) {
+                            Ok(c) => c,
+                            Err(_) => {
+                                if !sleep_interruptible(&out_running, Duration::from_millis(500)) {
+                                    break;
+                                }
+                                continue;
                             }
-                            continue;
-                        }
-                    };
+                        };
                     set_tracked_pid(&out_pids, 1, play.id());
                     if let Some(mut stdin) = play.stdin.take() {
                         while out_running.load(Ordering::Relaxed) {
@@ -922,10 +957,8 @@ impl AudioEngine {
             let mut mono_f32 = [0.0_f32; CAPTURE_BLOCK_SAMPLES];
 
             while running.load(Ordering::Relaxed) {
-                let (target_mic, target_spk) = desired_pair
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default();
+                let (target_mic, target_spk) =
+                    desired_pair.lock().map(|g| g.clone()).unwrap_or_default();
                 if target_mic.is_empty() || is_virtual_broadcast_node(&target_mic) {
                     if !sleep_interruptible(&running, Duration::from_millis(500)) {
                         break;
@@ -1433,13 +1466,21 @@ mod tests {
             mk_dev("alsa_input.pci.HiFi__Mic1__source", true, false),
         ];
         let spks_unplugged = vec![mk_dev("alsa_output.pci.HiFi__Speaker__sink", true, false)];
-        let spks_plugged = vec![mk_dev("alsa_output.pci.HiFi__Headphones__sink", true, false)];
+        let spks_plugged = vec![mk_dev(
+            "alsa_output.pci.HiFi__Headphones__sink",
+            true,
+            false,
+        )];
         assert_eq!(
-            pick_preferred_physical_mic(&mics, &spks_unplugged).unwrap().name,
+            pick_preferred_physical_mic(&mics, &spks_unplugged)
+                .unwrap()
+                .name,
             "alsa_input.pci.HiFi__Mic1__source"
         );
         assert_eq!(
-            pick_preferred_physical_mic(&mics, &spks_plugged).unwrap().name,
+            pick_preferred_physical_mic(&mics, &spks_plugged)
+                .unwrap()
+                .name,
             "alsa_input.pci.HiFi__Mic2__source"
         );
     }
@@ -1490,7 +1531,11 @@ mod tests {
             mk_dev("alsa_input.pci.HiFi__Headset__source", false, false),
             mk_dev("bluez_input.00_11_22_33_44_55.0", true, false),
         ];
-        let spks = vec![mk_dev("alsa_output.pci.HiFi__Headphones__sink", true, false)];
+        let spks = vec![mk_dev(
+            "alsa_output.pci.HiFi__Headphones__sink",
+            true,
+            false,
+        )];
         assert_eq!(
             pick_preferred_physical_mic(&mics, &spks).unwrap().name,
             "bluez_input.00_11_22_33_44_55.0"

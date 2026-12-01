@@ -7,7 +7,10 @@ pub mod config;
 pub mod devices;
 pub mod doctor;
 pub mod loopback_monitor;
+pub mod model_download;
 pub mod models;
+pub mod preview;
+pub mod pw_filter;
 pub mod routing;
 
 pub const APP_NAME: &str = "NVIDIA Broadcast (Linux)";

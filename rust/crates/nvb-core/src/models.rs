@@ -27,7 +27,7 @@ pub const MODEL_REGISTRY: &[ModelSpec] = &[
         url: "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx",
         purpose: "Recurrent neural video matting (CUDA/CPU) for Background Blur/Replace/Remove & Key Light",
         size_mb: 14.4,
-        expected_sha256: None,
+        expected_sha256: Some("88d4531297118f595bf2fd60f6f566aec2e559393802d1f436c380f0cbbd2828"),
     },
     ModelSpec {
         key: "selfie_segmenter",
@@ -35,7 +35,7 @@ pub const MODEL_REGISTRY: &[ModelSpec] = &[
         url: "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite",
         purpose: "MediaPipe fast portrait segmentation fallback",
         size_mb: 0.25,
-        expected_sha256: None,
+        expected_sha256: Some("191ac9529ae506ee0beefa6b2c945a172dab9d07d1e802a290a4e4038226658b"),
     },
     ModelSpec {
         key: "face_landmarker",
@@ -43,7 +43,7 @@ pub const MODEL_REGISTRY: &[ModelSpec] = &[
         url: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task",
         purpose: "MediaPipe 478-point face & iris landmarker for Auto Frame, Eye Contact, Key Light & Vignette",
         size_mb: 3.6,
-        expected_sha256: None,
+        expected_sha256: Some("64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"),
     },
 ];
 
@@ -68,7 +68,9 @@ pub fn models_dir() -> PathBuf {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+            let home = env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."));
             home.join(".local").join("share")
         });
     base.join("nv-broadcast").join("models")
@@ -146,6 +148,19 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn every_registry_entry_pins_a_sha256() {
+        for spec in MODEL_REGISTRY {
+            let h = spec
+                .expected_sha256
+                .unwrap_or_else(|| panic!("{} unpinned", spec.key));
+            assert_eq!(h.len(), 64, "{}", spec.key);
+            assert!(h
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        }
+    }
+
+    #[test]
     fn sha256_verification_and_registry_status() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -167,7 +182,10 @@ mod tests {
         assert_eq!(status.len(), 3);
         assert!(status["selfie_segmenter"].installed);
         assert_eq!(status["selfie_segmenter"].size_bytes, 2048);
-        assert_eq!(status["selfie_segmenter"].sha256.as_deref(), Some(digest.as_str()));
+        assert_eq!(
+            status["selfie_segmenter"].sha256.as_deref(),
+            Some(digest.as_str())
+        );
         assert!(!status["rvm_mobilenetv3"].installed);
 
         let _ = fs::remove_dir_all(&dir);

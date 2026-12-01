@@ -1,6 +1,7 @@
 //! On-demand webcam debounce, V4L2 mode selection, and pure-Rust GPU/CPU video effects.
 
 pub mod effects;
+pub mod v4l2_controls;
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;

@@ -25,9 +25,7 @@ use nvb_core::config::BroadcastConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{
-    write_wav_mono16, AudioBackend, AudioProcessConfig, AudioProcessor, SAMPLE_RATE,
-};
+use crate::{write_wav_mono16, AudioBackend, AudioProcessConfig, AudioProcessor, SAMPLE_RATE};
 
 pub const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "m4a", "aac", "flac", "ogg", "opus"];
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "avi"];
@@ -195,10 +193,7 @@ impl FileProcessor {
     }
 
     pub fn get_state(&self) -> FileJobState {
-        self.state
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default()
+        self.state.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
     pub fn cancel(&self) {
@@ -268,10 +263,7 @@ impl FileProcessor {
             };
             fs::create_dir_all(&out_dir)
                 .map_err(|e| format!("failed creating output directory: {e}"))?;
-            let stem = src
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("output");
+            let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
             let out_ext = if kind == "audio" && ext == "wav" {
                 "wav"
             } else if kind == "audio" {
@@ -508,7 +500,12 @@ impl FileProcessor {
         Ok(true)
     }
 
-    fn process_audio_file(&self, cfg: &BroadcastConfig, src: &Path, dst: &Path) -> Result<(), String> {
+    fn process_audio_file(
+        &self,
+        cfg: &BroadcastConfig,
+        src: &Path,
+        dst: &Path,
+    ) -> Result<(), String> {
         let td = TempDirGuard::new("nvb-audio-")?;
         let clean_wav = td.path().join("clean.wav");
 

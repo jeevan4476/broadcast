@@ -49,6 +49,9 @@ from nv_broadcast.config import (
     default_config,
 )
 from nv_broadcast.pipewire import (
+    generate_deepfilter_filter_chain_conf,
+    generate_rnnoise_filter_chain_conf,
+    generate_webrtc_echo_cancel_conf,
     VIRTUAL_MIC_SINK_NAME,
     VIRTUAL_MIC_SOURCE_NAME,
     VIRTUAL_NODE_NAMES,
@@ -455,6 +458,25 @@ def build_dsp_oracle() -> dict[str, Any]:
     }
 
 
+PW_FILTER_FAKE_PLUGINS = {
+    "deepfilternet": "/usr/lib64/ladspa/libdeep_filter_ladspa.so",
+    "rnnoise_ladspa": "/usr/lib64/ladspa/librnnoise_ladspa.so",
+}
+
+
+def build_pw_filter_fixtures() -> dict[str, str]:
+    """Golden PipeWire filter-chain confs (target_source="auto", fixed fake plugin paths)."""
+    return {
+        "pw_filter_deepfilternet.conf": generate_deepfilter_filter_chain_conf(
+            ladspa_plugin=PW_FILTER_FAKE_PLUGINS["deepfilternet"], target_source="auto"
+        ),
+        "pw_filter_rnnoise_ladspa.conf": generate_rnnoise_filter_chain_conf(
+            ladspa_plugin=PW_FILTER_FAKE_PLUGINS["rnnoise_ladspa"], target_source="auto"
+        ),
+        "pw_filter_webrtc_aec.conf": generate_webrtc_echo_cancel_conf(target_source="auto"),
+    }
+
+
 def main() -> int:
     FIXTURES_DIR.mkdir(parents=True, exist_ok=True)
     outputs = {
@@ -465,6 +487,10 @@ def main() -> int:
     for filename, payload in outputs.items():
         out_path = FIXTURES_DIR / filename
         out_path.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
+        print(f"Wrote {out_path.relative_to(REPO_ROOT)} ({out_path.stat().st_size} bytes)")
+    for filename, text in build_pw_filter_fixtures().items():
+        out_path = FIXTURES_DIR / filename
+        out_path.write_text(text, encoding="utf-8")
         print(f"Wrote {out_path.relative_to(REPO_ROOT)} ({out_path.stat().st_size} bytes)")
     return 0
 

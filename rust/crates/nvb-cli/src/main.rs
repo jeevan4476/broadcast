@@ -8,7 +8,7 @@ use std::f64::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use nvb_audio::{
@@ -26,6 +26,15 @@ use nvb_core::{APP_NAME, APP_VERSION};
 use serde_json::{json, Map, Value};
 
 const CONFIG_ORACLE_JSON: &str = include_str!("../../../fixtures/config_oracle.json");
+
+/// Python `_parse_bool`: 1/true/on/yes/enable(d) and 0/false/off/no/disable(d).
+fn parse_bool(val: &str) -> Result<bool, String> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" | "enable" | "enabled" => Ok(true),
+        "0" | "false" | "off" | "no" | "disable" | "disabled" => Ok(false),
+        _ => Err(format!("Invalid boolean value: {val}")),
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -63,30 +72,64 @@ enum Commands {
     Mic {
         #[arg(long)]
         device: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = ["auto", "pyrnnoise", "deepfilternet", "rnnoise_ladspa", "webrtc_aec", "ffmpeg_afftdn", "dsp"])]
         backend: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_bool)]
         noise_removal: Option<bool>,
         #[arg(long)]
         noise_strength: Option<f64>,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_bool)]
         echo_removal: Option<bool>,
         #[arg(long)]
         echo_strength: Option<f64>,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_bool)]
         studio_voice: Option<bool>,
-        #[arg(long)]
+        #[arg(long, value_parser = ["default", "bright", "full", "warm"])]
         mic_profile: Option<String>,
+        #[arg(long, value_parser = parse_bool)]
+        highpass: Option<bool>,
+        #[arg(long)]
+        highpass_hz: Option<i64>,
+        #[arg(long, value_parser = parse_bool)]
+        noise_gate: Option<bool>,
+        #[arg(long, value_parser = parse_bool)]
+        auto_gain: Option<bool>,
+    },
+    /// Record a short mic clip and write raw + processed WAVs
+    TestMic {
+        /// Seconds to record (clamped 1-10)
+        #[arg(long, default_value_t = 5.0)]
+        seconds: f32,
+        /// Play back the clip(s) afterwards
+        #[arg(long, default_value = "none", value_parser = ["none", "raw", "processed", "both"])]
+        play: String,
+        /// Output directory (default: <tmp>/nv-broadcast-test)
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// Write native PipeWire filter-chain config to ~/.config/pipewire/
+    InstallFilter {
+        #[arg(long, default_value = "auto", value_parser = ["auto", "webrtc_aec", "rnnoise_ladspa", "deepfilternet"])]
+        backend: String,
+        /// Print generated config without writing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Download/verify neural segmentation and face/iris landmark models
+    DownloadModels {
+        /// Only this model key (default: all)
+        #[arg(long)]
+        model: Option<String>,
     },
     /// Configure speaker output and incoming audio effects
     Speaker {
         #[arg(long)]
         device: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_bool)]
         noise_removal: Option<bool>,
         #[arg(long)]
         noise_strength: Option<f64>,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_bool)]
         echo_removal: Option<bool>,
         #[arg(long)]
         echo_strength: Option<f64>,
@@ -97,20 +140,92 @@ enum Commands {
         device: Option<String>,
         #[arg(long)]
         output_device: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_bool)]
         on_demand: Option<bool>,
         #[arg(long)]
         idle_timeout: Option<f64>,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_bool)]
         blur: Option<bool>,
         #[arg(long)]
         blur_strength: Option<f64>,
-        #[arg(long)]
+        #[arg(long, value_parser = ["performance", "quality"])]
         blur_mode: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_bool)]
         replace: Option<bool>,
         #[arg(long)]
+        replace_image: Option<String>,
+        #[arg(long, value_parser = ["studio_dark", "office_blur", "neon_green", "soft_daylight"])]
+        replace_preset: Option<String>,
+        #[arg(long, value_parser = parse_bool)]
         remove: Option<bool>,
+        #[arg(long)]
+        width: Option<u32>,
+        #[arg(long)]
+        height: Option<u32>,
+        #[arg(long)]
+        fps: Option<u32>,
+        #[arg(long, value_parser = parse_bool)]
+        mirror: Option<bool>,
+        #[arg(long, value_parser = parse_bool)]
+        split: Option<bool>,
+        #[arg(long, value_parser = parse_bool)]
+        auto_frame: Option<bool>,
+        #[arg(long)]
+        zoom: Option<f64>,
+        #[arg(long, value_parser = parse_bool)]
+        eye_contact: Option<bool>,
+        #[arg(long)]
+        eye_contact_strength: Option<f64>,
+        #[arg(long, value_parser = parse_bool)]
+        look_away: Option<bool>,
+        #[arg(long, value_parser = parse_bool)]
+        denoise: Option<bool>,
+        #[arg(long, value_parser = parse_bool)]
+        key_light: Option<bool>,
+        #[arg(long)]
+        warmth: Option<f64>,
+        #[arg(long, value_parser = parse_bool)]
+        vignette: Option<bool>,
+        #[arg(long)]
+        vignette_strength: Option<f64>,
+        #[arg(long, value_parser = parse_bool)]
+        face_tracking: Option<bool>,
+    },
+    /// Inspect or set physical webcam hardware controls
+    V4l2 {
+        #[arg(long, default_value = "/dev/video0")]
+        device: String,
+        /// CONTROL VALUE (repeatable)
+        #[arg(long = "set", num_args = 2, value_names = ["CONTROL", "VALUE"], action = clap::ArgAction::Append)]
+        set: Vec<String>,
+    },
+    /// Start virtual microphone, speakers, and/or camera pipeline
+    Start {
+        #[arg(long)]
+        mic: bool,
+        #[arg(long)]
+        speaker: bool,
+        #[arg(long)]
+        camera: bool,
+        #[arg(long)]
+        all: bool,
+        /// Auto-stop after N seconds (0 = until Ctrl+C)
+        #[arg(long, default_value_t = 0.0)]
+        duration: f64,
+    },
+    /// Tear down any active nv-broadcast PipeWire virtual audio modules
+    Stop,
+    /// Show Linux dependency setup instructions
+    InstallDeps {
+        #[arg(long, default_value_t = true)]
+        print_only: bool,
+    },
+    /// Launch the desktop interface
+    Gui {
+        #[arg(long, default_value = "mic", value_parser = ["mic", "speakers", "camera", "files", "settings"])]
+        tab: String,
+        #[arg(long)]
+        gtk: bool,
     },
     /// Start the local HTTP/SSE/MJPEG daemon (nvb-daemon)
     Serve {
@@ -588,9 +703,8 @@ fn run_reliability_checks() -> Value {
         "detail": "pw-cat args set node.autoconnect=false and node.dont-reconnect=true"
     }));
 
-    let links_ok = parse_pw_links(
-        "alsa_input.usb:capture_FL\n  |-> nv_broadcast_mic_capture:input_FL\n",
-    );
+    let links_ok =
+        parse_pw_links("alsa_input.usb:capture_FL\n  |-> nv_broadcast_mic_capture:input_FL\n");
     let links_dropped = parse_pw_links("alsa_input.usb:capture_FL\n");
     let drop_detected = is_pw_link_active("alsa_input.usb", "nv_broadcast_mic_capture", &links_ok)
         && !is_pw_link_active("alsa_input.usb", "nv_broadcast_mic_capture", &links_dropped);
@@ -649,6 +763,29 @@ fn emit_json(val: &Value) {
         "{}",
         serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".to_string())
     );
+}
+
+/// Repository root (parent of `rust/`), baked in at build time.
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
+static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_stop_signal(_: libc::c_int) {
+    STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn install_stop_handlers() {
+    let handler = on_stop_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: the handler only performs an atomic store, which is async-signal-safe.
+    unsafe {
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+    }
 }
 
 fn find_sibling_daemon() -> PathBuf {
@@ -710,6 +847,126 @@ fn main() -> ExitCode {
             emit_json(&payload);
             ExitCode::SUCCESS
         }
+        Commands::TestMic {
+            seconds,
+            play,
+            out_dir,
+        } => {
+            let cfg = BroadcastConfig::load_from_path(&cfg_path);
+            let secs = if seconds.is_finite() {
+                seconds.clamp(1.0, 10.0)
+            } else {
+                5.0
+            };
+            let dir = out_dir.unwrap_or_else(nvb_audio::mic_test::default_out_dir);
+            match nvb_audio::record_mic_test(&cfg, secs, &dir) {
+                Ok(res) => {
+                    let mut v = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("ok".to_string(), Value::Bool(true));
+                    }
+                    emit_json(&v);
+                    if play != "none" {
+                        let eng = nvb_audio::AudioEngine::new(std::sync::Arc::new(
+                            std::sync::RwLock::new(cfg.clone()),
+                        ));
+                        let wavs = [
+                            ("raw", res.raw_wav_path.as_str()),
+                            ("processed", res.processed_wav_path.as_str()),
+                        ];
+                        for (name, path) in wavs {
+                            if play == name || play == "both" {
+                                eng.play_wav(path, None);
+                                if play == "both" && name == "raw" {
+                                    std::thread::sleep(Duration::from_secs_f32(secs + 0.4));
+                                }
+                            }
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    emit_json(&json!({"ok": false, "error": e}));
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::DownloadModels { model } => {
+            let dir = nvb_core::models::models_dir();
+            let mut res = nvb_core::model_download::ensure_all_models(&dir, &|_, _, _| {});
+            if let Some(m) = &model {
+                res.retain(|r| r.0 == m);
+                if res.is_empty() {
+                    let (ok, msg) = nvb_core::model_download::ensure_model(m, &dir, &|_, _| {});
+                    res.push((Box::leak(m.clone().into_boxed_str()), ok, msg));
+                }
+            }
+            let payload = json!({
+                "ok": res.iter().all(|r| r.1),
+                "results": res.iter().map(|(k, o, m)| (k.to_string(), json!({"ok": o, "message": m}))).collect::<serde_json::Map<_, _>>(),
+                "models": nvb_core::models::get_models_status_in(&dir, false),
+            });
+            if cli.json {
+                emit_json(&payload);
+            } else {
+                let lines: Vec<String> = res
+                    .iter()
+                    .map(|(k, o, m)| format!("  [{}] {k}: {m}", if *o { "OK" } else { "FAIL" }))
+                    .collect();
+                println!("{}", lines.join("\n"));
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::InstallFilter { backend, dry_run } => {
+            use nvb_core::pw_filter::{self, FilterBackend, WebrtcOptions};
+            let cfg = BroadcastConfig::load_from_path(&cfg_path);
+            let target = cfg.microphone.device.clone();
+            let (backend, plugin) = match FilterBackend::parse(&backend) {
+                Some(b) => (b, pw_filter::find_plugin_for(b)),
+                None => pw_filter::detect_filter_backend(),
+            };
+            let conf = if backend == FilterBackend::WebrtcAec {
+                pw_filter::render_webrtc_aec(
+                    &target,
+                    WebrtcOptions {
+                        noise_suppression: cfg.microphone.effects.noise_removal.enabled,
+                        echo_cancellation: cfg.microphone.effects.room_echo_removal.enabled,
+                        high_pass: cfg.microphone.highpass_enabled,
+                        auto_gain: cfg.microphone.auto_gain_enabled,
+                    },
+                )
+            } else {
+                pw_filter::render_filter_chain(backend, &target, plugin.as_deref())
+            };
+            let name = backend.as_str();
+            if dry_run {
+                if cli.json {
+                    emit_json(&json!({"backend": name, "config": conf}));
+                } else {
+                    println!("{conf}");
+                }
+                return ExitCode::SUCCESS;
+            }
+            match pw_filter::install_filter_chain(&conf, &pw_filter::pipewire_user_conf_dir()) {
+                Ok(path) => {
+                    if cli.json {
+                        emit_json(
+                            &json!({"backend": name, "written_path": path.to_string_lossy()}),
+                        );
+                    } else {
+                        println!(
+                            "Wrote PipeWire {name} config to {}\nRestart PipeWire to activate: systemctl --user restart pipewire",
+                            path.display()
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::Mic {
             device,
             backend,
@@ -719,8 +976,24 @@ fn main() -> ExitCode {
             echo_strength,
             studio_voice,
             mic_profile,
+            highpass,
+            highpass_hz,
+            noise_gate,
+            auto_gain,
         } => {
             let mut cfg = BroadcastConfig::load_from_path(&cfg_path);
+            if let Some(v) = highpass {
+                cfg.microphone.highpass_enabled = v;
+            }
+            if let Some(v) = highpass_hz {
+                cfg.microphone.highpass_hz = v.clamp(20, 300);
+            }
+            if let Some(v) = noise_gate {
+                cfg.microphone.noise_gate_enabled = v;
+            }
+            if let Some(v) = auto_gain {
+                cfg.microphone.auto_gain_enabled = v;
+            }
             if let Some(d) = device {
                 cfg.microphone.device = d;
             }
@@ -790,9 +1063,42 @@ fn main() -> ExitCode {
             blur_strength,
             blur_mode,
             replace,
+            replace_image,
+            replace_preset,
             remove,
+            width,
+            height,
+            fps,
+            mirror,
+            split,
+            auto_frame,
+            zoom,
+            eye_contact,
+            eye_contact_strength,
+            look_away,
+            denoise,
+            key_light,
+            warmth,
+            vignette,
+            vignette_strength,
+            face_tracking,
         } => {
             let mut cfg = BroadcastConfig::load_from_path(&cfg_path);
+            if let Some(v) = width {
+                cfg.camera.width = v;
+            }
+            if let Some(v) = height {
+                cfg.camera.height = v;
+            }
+            if let Some(v) = fps {
+                cfg.camera.fps = v;
+            }
+            if let Some(v) = mirror {
+                cfg.camera.mirror = v;
+            }
+            if let Some(v) = split {
+                cfg.camera.split_preview = v;
+            }
             if let Some(d) = device {
                 cfg.camera.device = d;
             }
@@ -815,15 +1121,198 @@ fn main() -> ExitCode {
                 }
                 let _ = cfg.set_effect("background_blur", blur, Some(&p), true);
             }
-            if let Some(r) = replace {
-                let _ = cfg.set_effect("background_replace", Some(r), None, true);
+            if replace.is_some() || replace_image.is_some() || replace_preset.is_some() {
+                let mut p = Map::new();
+                if let Some(i) = replace_image {
+                    p.insert("imagePath".to_string(), json!(i));
+                }
+                if let Some(pr) = replace_preset {
+                    p.insert("preset".to_string(), json!(pr));
+                }
+                let _ = cfg.set_effect("background_replace", replace, Some(&p), true);
             }
             if let Some(r) = remove {
                 let _ = cfg.set_effect("background_remove", Some(r), None, true);
             }
+            if auto_frame.is_some() || zoom.is_some() {
+                let mut p = Map::new();
+                if let Some(z) = zoom {
+                    p.insert("zoom".to_string(), json!(z));
+                }
+                let _ = cfg.set_effect("auto_frame", auto_frame, Some(&p), true);
+            }
+            if eye_contact.is_some() || eye_contact_strength.is_some() || look_away.is_some() {
+                let mut p = Map::new();
+                if let Some(s) = eye_contact_strength {
+                    p.insert("strength".to_string(), json!(s));
+                }
+                if let Some(l) = look_away {
+                    p.insert("lookAway".to_string(), json!(l));
+                }
+                let _ = cfg.set_effect("eye_contact", eye_contact, Some(&p), true);
+            }
+            if let Some(d) = denoise {
+                let _ = cfg.set_effect("video_noise_removal", Some(d), None, true);
+            }
+            if key_light.is_some() || warmth.is_some() {
+                let mut p = Map::new();
+                if let Some(w) = warmth {
+                    p.insert("warmth".to_string(), json!(w));
+                }
+                let _ = cfg.set_effect("virtual_key_light", key_light, Some(&p), true);
+            }
+            if vignette.is_some() || vignette_strength.is_some() || face_tracking.is_some() {
+                let mut p = Map::new();
+                if let Some(s) = vignette_strength {
+                    p.insert("strength".to_string(), json!(s));
+                }
+                if let Some(f) = face_tracking {
+                    p.insert("faceTracking".to_string(), json!(f));
+                }
+                let _ = cfg.set_effect("vignette", vignette, Some(&p), true);
+            }
             let _ = cfg.save_to_path(&cfg_path);
             emit_json(&json!({"ok": true, "camera": cfg.camera}));
             ExitCode::SUCCESS
+        }
+        Commands::V4l2 { device, set } => {
+            let mut cfg = BroadcastConfig::load_from_path(&cfg_path);
+            let mut changes = Vec::new();
+            for pair in set.chunks(2) {
+                let (name, raw) = (&pair[0], pair.get(1).map_or("", String::as_str));
+                let Ok(val) = raw.parse::<i64>() else {
+                    eprintln!("invalid integer value: {raw}");
+                    return ExitCode::from(2);
+                };
+                match nvb_video::v4l2_controls::set_control(&device, name, val) {
+                    Ok(_) => {
+                        cfg.camera.v4l2_controls.insert(name.clone(), json!(val));
+                        changes.push(
+                            json!({"control": name, "value": val, "ok": true, "message": "ok"}),
+                        );
+                    }
+                    Err(e) => changes
+                        .push(json!({"control": name, "value": val, "ok": false, "message": e})),
+                }
+            }
+            if !set.is_empty() {
+                let _ = cfg.save_to_path(&cfg_path);
+            }
+            let ctrls = nvb_video::v4l2_controls::list_controls(&device).unwrap_or_default();
+            if cli.json {
+                emit_json(&json!({"device": device, "changes": changes, "controls": ctrls}));
+            } else {
+                println!("V4L2 Hardware Controls for {device}:");
+                for c in &ctrls {
+                    println!(
+                        "  {:28} = {:5}  (min={}, max={}, default={})",
+                        c.name, c.value, c.minimum, c.maximum, c.default
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::Stop => {
+            let mut pw = PipeWireVirtualManager::default();
+            pw.cleanup_all();
+            let v = json!({"stopped": true, "virtual_nodes": PipeWireVirtualManager::find_existing_virtual_nodes()});
+            if cli.json {
+                emit_json(&v);
+            } else {
+                println!("Stopped virtual audio devices.");
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::Start {
+            mic,
+            speaker,
+            camera,
+            all,
+            duration,
+        } => {
+            let want_mic = all || mic || (!speaker && !camera);
+            let want_spk = all || speaker;
+            let want_cam = all || camera;
+            let cfg = std::sync::Arc::new(std::sync::RwLock::new(BroadcastConfig::load_from_path(
+                &cfg_path,
+            )));
+            let audio = nvb_audio::AudioEngine::new(cfg);
+            let mut lines = Vec::new();
+            if want_mic {
+                let (ok, m) = audio.start_microphone();
+                lines.push(if ok {
+                    format!("mic: {m}")
+                } else {
+                    format!("mic FAILED: {m}")
+                });
+            }
+            if want_spk {
+                let (ok, m) = audio.start_speakers();
+                lines.push(if ok {
+                    format!("speaker: {m}")
+                } else {
+                    format!("speaker FAILED: {m}")
+                });
+            }
+            if want_cam {
+                lines.push(
+                    "camera FAILED: the camera pipeline runs inside nvb-daemon; use `nv-broadcast serve --autostart`"
+                        .to_string(),
+                );
+            }
+            println!("{}", lines.join("\n"));
+            install_stop_handlers();
+            let stop = &STOP;
+            let t_end =
+                (duration > 0.0).then(|| Instant::now() + Duration::from_secs_f64(duration));
+            while !stop.load(std::sync::atomic::Ordering::Relaxed)
+                && t_end.is_none_or(|t| Instant::now() < t)
+            {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            audio.stop_all();
+            ExitCode::SUCCESS
+        }
+        Commands::InstallDeps { .. } => {
+            let script = repo_root().join("install-deps.sh");
+            let fedora = "sudo dnf install akmod-v4l2loopback v4l2loopback v4l-utils ladspa-noise-suppression-for-voice";
+            let load = "sudo modprobe v4l2loopback devices=1 video_nr=10 card_label=\"NVIDIA Broadcast Camera\" exclusive_caps=1";
+            let ort = format!("bash {} --ort", script.display());
+            if cli.json {
+                emit_json(&json!({
+                    "script": script.to_string_lossy(),
+                    "fedora_packages": fedora,
+                    "load_virtual_camera": load,
+                    "onnxruntime": ort,
+                }));
+            } else {
+                println!(
+                    "Optional Linux Dependencies for Virtual Webcam:\n  1. Virtual camera + RNNoise LADSPA:\n     {fedora}\n  2. Load virtual camera device:\n     {load}\n  3. ONNX Runtime for GPU effects:\n     {ort}"
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Commands::Gui { tab, .. } => {
+            let ui = repo_root().join("ui");
+            if !ui.join("main.js").is_file() {
+                eprintln!("ui/main.js not found at {}", ui.display());
+                return ExitCode::FAILURE;
+            }
+            let mut c = Command::new("bunx");
+            c.args(["electron", &ui.to_string_lossy(), &format!("--tab={tab}")])
+                .env("NVB_INITIAL_TAB", &tab)
+                .current_dir(&ui);
+            {
+                let p = &cfg_path;
+                c.env("NVB_CONFIG_PATH", p);
+            }
+            match c.status() {
+                Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
+                Err(e) => {
+                    eprintln!("failed to launch bunx electron: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Commands::Serve {
             host,
@@ -880,7 +1369,10 @@ fn main() -> ExitCode {
             if cli.json {
                 emit_json(&serde_json::to_value(&state).unwrap_or_else(|_| json!({})));
             } else {
-                println!("[{}] {} -> {}", state.status, state.message, state.output_path);
+                println!(
+                    "[{}] {} -> {}",
+                    state.status, state.message, state.output_path
+                );
             }
             if state.status == "completed" {
                 ExitCode::SUCCESS
@@ -920,6 +1412,60 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    const CLI_ORACLE: &str = include_str!("../../../fixtures/cli_flags_oracle.json");
+
+    /// Every subcommand/flag of the Python CLI (extracted from argparse) parses.
+    #[test]
+    fn every_python_flag_parses() {
+        let oracle: Value = serde_json::from_str(CLI_ORACLE).unwrap();
+        let mut n = 0;
+        for (cmd, flags) in oracle.as_object().unwrap() {
+            let mut sub = vec!["nv-broadcast".to_string(), cmd.clone()];
+            if cmd == "process-file" {
+                sub.push("in.wav".into());
+            }
+            Cli::try_parse_from(&sub).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+            for f in flags.as_array().unwrap() {
+                let Some(flag) = f["flag"].as_str() else {
+                    continue;
+                };
+                let vals: Vec<String> = match f["takes"].as_u64().unwrap() {
+                    0 => vec![],
+                    2 => vec!["brightness".into(), "5".into()],
+                    _ => {
+                        let v = if let Some(c) = f["choices"].as_array() {
+                            c[0].as_str().unwrap().to_string()
+                        } else {
+                            match f["type"].as_str() {
+                                Some("int" | "float") => "1".into(),
+                                Some("_parse_bool") => "on".into(),
+                                _ => "x".into(),
+                            }
+                        };
+                        vec![v]
+                    }
+                };
+                let mut argv = sub.to_vec();
+                argv.push(flag.to_string());
+                argv.extend(vals);
+                Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+                n += 1;
+            }
+        }
+        assert!(n >= 60, "only {n} flags exercised");
+    }
+
+    #[test]
+    fn python_bool_spellings() {
+        for t in ["1", "true", "on", "yes", "enable", "ENABLED"] {
+            assert_eq!(parse_bool(t), Ok(true));
+        }
+        for f in ["0", "false", "off", "no", "disable", "disabled"] {
+            assert_eq!(parse_bool(f), Ok(false));
+        }
+        assert!(parse_bool("maybe").is_err());
+    }
+
     use super::*;
 
     #[test]

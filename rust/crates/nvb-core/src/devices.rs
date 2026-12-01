@@ -167,7 +167,10 @@ pub fn parse_pactl_short(output: &str, kind: &str, default_name: &str) -> Vec<Au
     devices
 }
 
-pub fn list_audio_devices(include_monitors: bool, include_virtual: bool) -> (Vec<AudioDevice>, Vec<AudioDevice>, String, String) {
+pub fn list_audio_devices(
+    include_monitors: bool,
+    include_virtual: bool,
+) -> (Vec<AudioDevice>, Vec<AudioDevice>, String, String) {
     if !command_exists("pactl") {
         return (Vec::new(), Vec::new(), String::new(), String::new());
     }
@@ -254,7 +257,10 @@ pub fn list_bluetooth_audio_cards() -> Vec<BluetoothCard> {
 pub fn set_bluetooth_headset_mode(card_name: &str, enable_mic: bool) -> (bool, String) {
     let cards = list_bluetooth_audio_cards();
     let Some(card) = cards.into_iter().find(|c| c.name == card_name) else {
-        return (false, format!("Bluetooth audio card not found: {card_name}"));
+        return (
+            false,
+            format!("Bluetooth audio card not found: {card_name}"),
+        );
     };
     let wanted = if enable_mic {
         card.profiles
@@ -269,8 +275,15 @@ pub fn set_bluetooth_headset_mode(card_name: &str, enable_mic: bool) -> (bool, S
         card.profiles.iter().find(|p| p.starts_with("a2dp-sink"))
     };
     let Some(profile) = wanted else {
-        let mode = if enable_mic { "headset mic" } else { "A2DP stereo" };
-        return (false, format!("No matching {mode} profile on {}", card.description));
+        let mode = if enable_mic {
+            "headset mic"
+        } else {
+            "A2DP stereo"
+        };
+        return (
+            false,
+            format!("No matching {mode} profile on {}", card.description),
+        );
     };
     let (ok, _, err) = run_cmd("pactl", &["set-card-profile", card_name, profile]);
     if ok {
@@ -437,7 +450,13 @@ pub fn query_gpu_live() -> Value {
             "temp_c": 0,
         });
     }
-    let parts: Vec<&str> = out.lines().next().unwrap_or("").split(',').map(str::trim).collect();
+    let parts: Vec<&str> = out
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .collect();
     let parse_i = |idx: usize| -> i64 {
         parts
             .get(idx)
@@ -454,7 +473,7 @@ pub fn query_gpu_live() -> Value {
     })
 }
 
-fn find_ladspa_plugin(candidates: &[&str]) -> String {
+pub fn find_ladspa_plugin(candidates: &[&str]) -> String {
     let mut dirs: Vec<PathBuf> = vec![
         PathBuf::from("/usr/lib64/ladspa"),
         PathBuf::from("/usr/lib/ladspa"),
@@ -563,7 +582,11 @@ mod tests {
 100\tnvb_aec_source\tPipeWire\tfloat32le 1ch 48000Hz\tSUSPENDED
 101\talsa_output.pci.monitor\tPipeWire\ts32le 2ch 48000Hz\tIDLE
 ";
-        let devs = parse_pactl_short(sample, "microphone", "alsa_input.pci-0000_00_1f.3.HiFi__Mic1__source");
+        let devs = parse_pactl_short(
+            sample,
+            "microphone",
+            "alsa_input.pci-0000_00_1f.3.HiFi__Mic1__source",
+        );
         assert_eq!(devs.len(), 5);
         assert!(devs[0].is_default);
         assert!(!devs[0].is_virtual);

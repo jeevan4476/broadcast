@@ -36,12 +36,18 @@ use nvb_core::devices::{
 };
 use nvb_core::doctor::run_doctor;
 use nvb_core::loopback_monitor::list_loopback_consumers;
-use nvb_core::models::get_models_status;
+use nvb_core::models::get_models_status_in;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::signal;
+use tokio::sync::watch;
 use tokio_stream::wrappers::IntervalStream;
 use tokio_stream::StreamExt;
+
+mod routes;
+
+/// Latest preview JPEG published by the camera worker (`None` while the camera is off).
+type PreviewTx = watch::Sender<Option<Arc<Vec<u8>>>>;
 
 const CATALOG_ORACLE_JSON: &str = include_str!("../../../fixtures/config_oracle.json");
 
@@ -96,6 +102,8 @@ fn daemon_state_path() -> PathBuf {
 struct CameraController {
     state: CameraState,
     worker: Option<Child>,
+    preview: PreviewTx,
+    preview_reader: Option<std::thread::JoinHandle<()>>,
     active_input: String,
     active_output: String,
     active_resolution: String,
@@ -109,6 +117,8 @@ impl Default for CameraController {
         Self {
             state: CameraState::Off,
             worker: None,
+            preview: watch::channel(None).0,
+            preview_reader: None,
             active_input: String::new(),
             active_output: String::new(),
             active_resolution: String::new(),
@@ -120,6 +130,12 @@ impl Default for CameraController {
 }
 
 impl CameraController {
+    fn with_preview(preview: PreviewTx) -> Self {
+        let mut c = Self::default();
+        c.preview = preview;
+        c
+    }
+
     fn start_manual(&mut self, cfg: &BroadcastConfig, preview_only: bool) -> (bool, String) {
         self.stop(false);
         self.state = self.state.start_manual();
@@ -129,7 +145,10 @@ impl CameraController {
         } else {
             cfg.camera.output_device.clone()
         };
-        self.active_resolution = format!("{}x{}@{}", cfg.camera.width, cfg.camera.height, cfg.camera.fps);
+        self.active_resolution = format!(
+            "{}x{}@{}",
+            cfg.camera.width, cfg.camera.height, cfg.camera.fps
+        );
         self.segmentation_backend = cfg.segmentation_backend.clone();
         self.face_backend = "worker".to_string();
         self.last_error.clear();
@@ -181,13 +200,31 @@ impl CameraController {
                     ]);
                 }
             }
-            match cmd
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                Ok(child) => self.worker = Some(child),
+            // Stream mode writes framed preview JPEGs on stdout; other modes print text there.
+            let framed_preview = !preview_only
+                && bin.file_name().and_then(|n| n.to_str()) == Some("nvb-camera-worker");
+            cmd.stdin(Stdio::null()).stderr(Stdio::null());
+            cmd.stdout(if framed_preview {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            });
+            match cmd.spawn() {
+                Ok(mut child) => {
+                    if framed_preview {
+                        if let Some(mut out) = child.stdout.take() {
+                            let tx = self.preview.clone();
+                            self.preview_reader = Some(std::thread::spawn(move || {
+                                while let Ok(Some(jpeg)) = nvb_core::preview::read_frame(&mut out) {
+                                    tx.send_replace(Some(Arc::new(jpeg)));
+                                }
+                                // Worker exited on its own: fall back to the standby slate.
+                                tx.send_replace(None);
+                            }));
+                        }
+                    }
+                    self.worker = Some(child);
+                }
                 Err(e) => self.last_error = format!("worker spawn failed: {e}"),
             }
         }
@@ -208,6 +245,12 @@ impl CameraController {
             let _ = child.kill();
             let _ = child.wait();
         }
+        // Worker exit closes the pipe, so the reader returns promptly; join before clearing
+        // so a late frame cannot repopulate the preview after stop.
+        if let Some(h) = self.preview_reader.take() {
+            let _ = h.join();
+        }
+        self.preview.send_replace(None);
         self.state = if shutdown {
             self.state.shutdown()
         } else {
@@ -313,15 +356,36 @@ struct AppState {
     incompatible_groups: Vec<Vec<String>>,
     audio: AudioEngine,
     camera: Mutex<CameraController>,
+    preview: PreviewTx,
+    /// Directory snapshots are written to (`NVB_SNAPSHOT_DIR` or `~/Pictures/NVIDIA Broadcast`).
+    snapshot_dir: PathBuf,
+    /// Directory the PipeWire filter-chain conf is written to
+    /// (`$XDG_CONFIG_HOME` or `~/.config` + `pipewire/pipewire.conf.d`).
+    pw_conf_dir: PathBuf,
+    /// Directory neural models live in / are downloaded to.
+    models_dir: PathBuf,
     files: FileProcessor,
     cache: RwLock<CachedSystemState>,
 }
 
 impl AppState {
     fn new(config_path: PathBuf, auth_token: String) -> Arc<Self> {
+        Self::with_snapshot_dir(
+            config_path,
+            auth_token,
+            routes::camera::default_snapshot_dir(),
+        )
+    }
+
+    fn with_snapshot_dir(
+        config_path: PathBuf,
+        auth_token: String,
+        snapshot_dir: PathBuf,
+    ) -> Arc<Self> {
         let cfg = BroadcastConfig::load_from_path(&config_path);
         let config_arc = Arc::new(RwLock::new(cfg));
         let audio = AudioEngine::new(Arc::clone(&config_arc));
+        let preview: PreviewTx = watch::channel(None).0;
         let incompatible_groups = INCOMPATIBLE_GROUPS
             .iter()
             .map(|g| g.iter().map(|s| (*s).to_string()).collect())
@@ -334,10 +398,43 @@ impl AppState {
             catalog: load_effect_catalog(),
             incompatible_groups,
             audio,
-            camera: Mutex::new(CameraController::default()),
+            camera: Mutex::new(CameraController::with_preview(preview.clone())),
+            preview,
+            snapshot_dir,
+            pw_conf_dir: nvb_core::pw_filter::pipewire_user_conf_dir(),
+            models_dir: nvb_core::models::models_dir(),
             files: FileProcessor::new(),
             cache: RwLock::new(CachedSystemState::default()),
         })
+    }
+
+    #[cfg(test)]
+    fn with_models_dir(config_path: PathBuf, auth_token: String, models_dir: PathBuf) -> Arc<Self> {
+        let mut st = Self::new(config_path, auth_token);
+        Arc::get_mut(&mut st)
+            .expect("fresh AppState is uniquely owned")
+            .models_dir = models_dir;
+        st
+    }
+
+    /// Force the next cache refresh to re-read model status.
+    fn invalidate_models_cache(&self) {
+        if let Ok(mut c) = self.cache.write() {
+            c.last_refresh = Instant::now() - Duration::from_secs(60);
+        }
+    }
+
+    #[cfg(test)]
+    fn with_pw_conf_dir(
+        config_path: PathBuf,
+        auth_token: String,
+        pw_conf_dir: PathBuf,
+    ) -> Arc<Self> {
+        let mut st = Self::new(config_path, auth_token);
+        Arc::get_mut(&mut st)
+            .expect("fresh AppState is uniquely owned")
+            .pw_conf_dir = pw_conf_dir;
+        st
     }
 
     fn refresh_cache_if_stale(&self, max_age: Duration, include_caps: bool) {
@@ -352,7 +449,8 @@ impl AppState {
         let devices = build_devices_payload(false);
         let virtual_nodes = PipeWireVirtualManager::find_existing_virtual_nodes();
         let gpu_live = query_gpu_live();
-        let models = serde_json::to_value(get_models_status()).unwrap_or_else(|_| json!({}));
+        let models = serde_json::to_value(get_models_status_in(&self.models_dir, false))
+            .unwrap_or_else(|_| json!({}));
         let capabilities = if include_caps {
             Some(probe_capabilities())
         } else {
@@ -557,10 +655,7 @@ async fn post_files_start(
     if !st.check_auth(&headers, &q) {
         return unauthorized();
     }
-    let input_path = body
-        .get("input_path")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let input_path = body.get("input_path").and_then(Value::as_str).unwrap_or("");
     let output_path = body
         .get("output_path")
         .and_then(Value::as_str)
@@ -592,22 +687,6 @@ async fn post_files_cancel(
     Json(json!({"ok": true, "state": st.files.get_state()})).into_response()
 }
 
-async fn get_camera_v4l2(
-    State(st): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(q): Query<HashMap<String, String>>,
-) -> Response {
-    if !st.check_auth(&headers, &q) {
-        return unauthorized();
-    }
-    let dev = q
-        .get("device")
-        .filter(|d| !d.is_empty() && d.as_str() != "auto")
-        .cloned()
-        .unwrap_or_else(|| "/dev/video0".to_string());
-    Json(json!({"device": dev, "controls": []})).into_response()
-}
-
 async fn get_events_sse(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -616,10 +695,11 @@ async fn get_events_sse(
     if !st.check_auth(&headers, &q) {
         return unauthorized();
     }
-    let stream = IntervalStream::new(tokio::time::interval(Duration::from_millis(80))).map(move |_| {
-        let data = serde_json::to_string(&st.telemetry()).unwrap_or_else(|_| "{}".to_string());
-        Ok::<Event, Infallible>(Event::default().data(data))
-    });
+    let stream =
+        IntervalStream::new(tokio::time::interval(Duration::from_millis(80))).map(move |_| {
+            let data = serde_json::to_string(&st.telemetry()).unwrap_or_else(|_| "{}".to_string());
+            Ok::<Event, Infallible>(Event::default().data(data))
+        });
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
@@ -866,7 +946,11 @@ async fn post_set_default(
         _ => (false, format!("Invalid target: {target}")),
     };
     st.refresh_cache_if_stale(Duration::ZERO, false);
-    let devs = st.cache.read().map(|c| c.devices.clone()).unwrap_or_else(|_| build_devices_payload(false));
+    let devs = st
+        .cache
+        .read()
+        .map(|c| c.devices.clone())
+        .unwrap_or_else(|_| build_devices_payload(false));
     Json(json!({"ok": ok, "message": msg, "devices": devs})).into_response()
 }
 
@@ -886,7 +970,11 @@ async fn post_bluetooth_profile(
         .unwrap_or(true);
     let (ok, msg) = set_bluetooth_headset_mode(card, enable_mic);
     st.refresh_cache_if_stale(Duration::ZERO, false);
-    let devs = st.cache.read().map(|c| c.devices.clone()).unwrap_or_else(|_| build_devices_payload(false));
+    let devs = st
+        .cache
+        .read()
+        .map(|c| c.devices.clone())
+        .unwrap_or_else(|_| build_devices_payload(false));
     Json(json!({"ok": ok, "message": msg, "devices": devs})).into_response()
 }
 
@@ -994,11 +1082,19 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/devices", get(get_devices))
         .route("/api/doctor", get(get_doctor))
         .route("/api/files/state", get(get_files_state))
-        .route("/api/camera/v4l2", get(get_camera_v4l2))
+        .route(
+            "/api/camera/v4l2",
+            get(routes::camera::get_camera_v4l2).post(routes::camera::post_camera_v4l2),
+        )
         .route("/api/events", get(get_events_sse))
         .route("/api/effect", post(post_effect))
         .route("/api/audio/mic/start", post(post_mic_start))
         .route("/api/audio/mic/stop", post(post_mic_stop))
+        .route("/api/audio/mic/test", post(routes::audio::post_mic_test))
+        .route(
+            "/api/audio/install-filter",
+            post(routes::audio::post_install_filter),
+        )
         .route("/api/audio/mic/config", post(post_mic_config))
         .route("/api/audio/speaker/start", post(post_spk_start))
         .route("/api/audio/speaker/stop", post(post_spk_stop))
@@ -1008,6 +1104,15 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/audio/stop-play", post(post_audio_stop_play))
         .route("/api/audio/set-default", post(post_set_default))
         .route("/api/audio/bluetooth-profile", post(post_bluetooth_profile))
+        .route(
+            "/api/camera/stream.mjpeg",
+            get(routes::camera::get_stream_mjpeg),
+        )
+        .route(
+            "/api/models/download",
+            post(routes::models::post_models_download),
+        )
+        .route("/api/camera/snapshot", post(routes::camera::post_snapshot))
         .route("/api/camera/start", post(post_camera_start))
         .route("/api/camera/stop", post(post_camera_stop))
         .route("/api/camera/config", post(post_camera_config))
@@ -1128,10 +1233,11 @@ fn main() {
                         }
                         if !mic_ready && !retry_state.audio.mic_running() {
                             let st_clone = Arc::clone(&retry_state);
-                            let (ok, msg) =
-                                tokio::task::spawn_blocking(move || st_clone.audio.start_microphone())
-                                    .await
-                                    .unwrap_or((false, String::new()));
+                            let (ok, msg) = tokio::task::spawn_blocking(move || {
+                                st_clone.audio.start_microphone()
+                            })
+                            .await
+                            .unwrap_or((false, String::new()));
                             if ok {
                                 eprintln!("autostart mic recovered: {msg}");
                                 mic_ready = true;
@@ -1141,10 +1247,11 @@ fn main() {
                         }
                         if !spk_ready && !retry_state.audio.speaker_running() {
                             let st_clone = Arc::clone(&retry_state);
-                            let (ok, msg) =
-                                tokio::task::spawn_blocking(move || st_clone.audio.start_speakers())
-                                    .await
-                                    .unwrap_or((false, String::new()));
+                            let (ok, msg) = tokio::task::spawn_blocking(move || {
+                                st_clone.audio.start_speakers()
+                            })
+                            .await
+                            .unwrap_or((false, String::new()));
                             if ok {
                                 eprintln!("autostart speakers recovered: {msg}");
                                 spk_ready = true;
@@ -1304,8 +1411,14 @@ mod tests {
         )
         .await;
         assert_eq!(code, 200);
-        assert_eq!(sorted_keys(&body), string_vec(&oracle["state"]["top_level_keys"]));
-        assert_eq!(sorted_keys(&body["telemetry"]), string_vec(&oracle["state"]["telemetry_keys"]));
+        assert_eq!(
+            sorted_keys(&body),
+            string_vec(&oracle["state"]["top_level_keys"])
+        );
+        assert_eq!(
+            sorted_keys(&body["telemetry"]),
+            string_vec(&oracle["state"]["telemetry_keys"])
+        );
 
         // 4. Authorized /api/devices
         let (code, body) = http_req(
@@ -1314,10 +1427,14 @@ mod tests {
         )
         .await;
         assert_eq!(code, 200);
-        assert_eq!(sorted_keys(&body), string_vec(&oracle["devices"]["top_level_keys"]));
+        assert_eq!(
+            sorted_keys(&body),
+            string_vec(&oracle["devices"]["top_level_keys"])
+        );
 
         // 5. Authorized POST /api/effect
-        let payload = r#"{"effect_id":"studio_voice","enabled":true,"params":{"micProfile":"warm"}}"#;
+        let payload =
+            r#"{"effect_id":"studio_voice","enabled":true,"params":{"micProfile":"warm"}}"#;
         let (code, body) = http_req(
             addr,
             &format!(
@@ -1327,7 +1444,10 @@ mod tests {
         )
         .await;
         assert_eq!(code, 200);
-        assert_eq!(sorted_keys(&body), string_vec(&oracle["post_effect"]["keys"]));
+        assert_eq!(
+            sorted_keys(&body),
+            string_vec(&oracle["post_effect"]["keys"])
+        );
         assert_eq!(body["ok"], oracle["post_effect"]["ok"]);
         assert_eq!(body["applied"], oracle["post_effect"]["applied"]);
         assert_eq!(
@@ -1345,7 +1465,8 @@ mod tests {
         assert_eq!(body["status"], "idle");
         assert_eq!(body["active"], false);
 
-        let fpayload = r#"{"input_path":"/nonexistent/clip.mp4","apply_audio":true,"apply_video":false}"#;
+        let fpayload =
+            r#"{"input_path":"/nonexistent/clip.mp4","apply_audio":true,"apply_video":false}"#;
         let (code, body) = http_req(
             addr,
             &format!(

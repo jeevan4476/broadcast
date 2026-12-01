@@ -3,6 +3,7 @@
 pub mod dsp;
 pub mod engine;
 pub mod file_processor;
+pub mod mic_test;
 
 use std::collections::HashMap;
 
@@ -14,6 +15,7 @@ pub use engine::{AudioEngine, PipeWireVirtualManager};
 pub use file_processor::{
     has_enabled_video_effects, FileJobState, FileProcessor, AUDIO_EXTENSIONS, VIDEO_EXTENSIONS,
 };
+pub use mic_test::{process_recorded, record_mic_test, MicTestResult};
 
 pub use nvb_core::api_contract::AudioMeterReading;
 pub use nvb_core::routing::{
@@ -491,22 +493,36 @@ mod tests {
             pairs_from_json(&pp["aux_positional"])
         );
 
-        let pulse_rec_mono = build_pulse_record_args("alsa_input.test", "nvb_mic_cap", SAMPLE_RATE, 1, 20);
+        let pulse_rec_mono =
+            build_pulse_record_args("alsa_input.test", "nvb_mic_cap", SAMPLE_RATE, 1, 20);
         assert!(pulse_rec_mono.contains(&"--property=node.dont-reconnect=true".to_string()));
         assert!(pulse_rec_mono.contains(&"--property=target.object=alsa_input.test".to_string()));
         assert!(pulse_rec_mono.contains(&"--property=node.name=nvb_mic_cap".to_string()));
-        assert!(!pulse_rec_mono.iter().any(|a| a.starts_with("--channel-map=")));
+        assert!(!pulse_rec_mono
+            .iter()
+            .any(|a| a.starts_with("--channel-map=")));
 
-        let pulse_rec_stereo = build_pulse_record_args("nv_broadcast_speakers.monitor", "nvb_spk_cap", SAMPLE_RATE, 2, 20);
+        let pulse_rec_stereo = build_pulse_record_args(
+            "nv_broadcast_speakers.monitor",
+            "nvb_spk_cap",
+            SAMPLE_RATE,
+            2,
+            20,
+        );
         assert!(pulse_rec_stereo.contains(&"--channels=2".to_string()));
         assert!(pulse_rec_stereo.contains(&"--channel-map=front-left,front-right".to_string()));
 
-        let pulse_play_stereo = build_pulse_playback_args("nv_broadcast_mic_bus", "nvb_mic_feed", SAMPLE_RATE, 2, 40);
+        let pulse_play_stereo =
+            build_pulse_playback_args("nv_broadcast_mic_bus", "nvb_mic_feed", SAMPLE_RATE, 2, 40);
         assert!(pulse_play_stereo.contains(&"--property=node.dont-reconnect=true".to_string()));
-        assert!(pulse_play_stereo.contains(&"--property=target.object=nv_broadcast_mic_bus".to_string()));
+        assert!(pulse_play_stereo
+            .contains(&"--property=target.object=nv_broadcast_mic_bus".to_string()));
         assert!(pulse_play_stereo.contains(&"--channel-map=front-left,front-right".to_string()));
 
-        let pulse_play_mono = build_pulse_playback_args("alsa_output.test", "nvb_mono_out", SAMPLE_RATE, 1, 40);
-        assert!(!pulse_play_mono.iter().any(|a| a.starts_with("--channel-map=")));
+        let pulse_play_mono =
+            build_pulse_playback_args("alsa_output.test", "nvb_mono_out", SAMPLE_RATE, 1, 40);
+        assert!(!pulse_play_mono
+            .iter()
+            .any(|a| a.starts_with("--channel-map=")));
     }
 }

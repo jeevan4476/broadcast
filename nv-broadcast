@@ -6,8 +6,8 @@ SCRIPT_DIR="$(cd "$(dirname "${SCRIPT_PATH}")" && pwd)"
 export PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 
 # Strangler-Fig engine selector: default to native Rust binaries when built,
-# with instant one-variable rollback (`NVB_ENGINE=python`) and automatic Python
-# routing for GUI and Python-only utility subcommands.
+# with instant one-variable rollback (`NVB_ENGINE=python`); only the legacy
+# GTK fallback (`gui --gtk`) still routes to Python.
 if [[ "${NVB_ENGINE:-rust}" == "rust" ]]; then
     RUST_CLI="${SCRIPT_DIR}/rust/target/release/nvb-cli"
     if [[ ! -x "${RUST_CLI}" ]]; then
@@ -17,7 +17,7 @@ if [[ "${NVB_ENGINE:-rust}" == "rust" ]]; then
         use_rust=true
         for arg in "$@"; do
             case "${arg}" in
-                gui|install-filter|install-deps|test-mic|v4l2|stop)
+                --gtk)
                     use_rust=false
                     break
                     ;;

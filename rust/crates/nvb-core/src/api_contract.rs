@@ -188,7 +188,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(err, oracle["unauthorized_response"]["body"]);
-        assert_eq!(sorted_keys(&err), string_vec(&oracle["unauthorized_response"]["keys"]));
+        assert_eq!(
+            sorted_keys(&err),
+            string_vec(&oracle["unauthorized_response"]["keys"])
+        );
 
         let health = serde_json::to_value(HealthResponse::ok()).unwrap();
         assert_eq!(health, oracle["health"]["body"]);

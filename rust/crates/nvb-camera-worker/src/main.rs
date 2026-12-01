@@ -13,9 +13,8 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use nvb_core::config::BroadcastConfig;
 use nvb_core::{APP_NAME, APP_VERSION};
-use nvb_video::{
-    build_preset_background, CameraEffectsConfig, RgbFrame, VideoEffectsPipeline,
-};
+use nvb_video::{build_preset_background, CameraEffectsConfig, RgbFrame, VideoEffectsPipeline};
+mod preview;
 use serde_json::{json, Map, Value};
 
 #[derive(Parser, Debug)]
@@ -138,7 +137,10 @@ fn load_frame_sequence(dir: &Path, prefix: &str) -> Result<Vec<RgbFrame>, String
         .collect();
     paths.sort();
     if paths.is_empty() {
-        return Err(format!("no '{prefix}*.png' frames found in {}", dir.display()));
+        return Err(format!(
+            "no '{prefix}*.png' frames found in {}",
+            dir.display()
+        ));
     }
     let mut frames = Vec::with_capacity(paths.len());
     for p in paths {
@@ -163,7 +165,8 @@ fn save_alpha_png(alpha: &[f32], w: usize, h: usize, path: &Path) -> Result<(), 
 fn run_bench(in_dir: &Path, out_dir: &Path, backend: &str) -> Result<Value, String> {
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let clean_frames = load_frame_sequence(in_dir, "clean_")?;
-    let noisy_frames = load_frame_sequence(in_dir, "noisy_").unwrap_or_else(|_| clean_frames.clone());
+    let noisy_frames =
+        load_frame_sequence(in_dir, "noisy_").unwrap_or_else(|_| clean_frames.clone());
     let w = clean_frames[0].width;
     let h = clean_frames[0].height;
 
@@ -171,7 +174,9 @@ fn run_bench(in_dir: &Path, out_dir: &Path, backend: &str) -> Result<Value, Stri
     let seg_backend = pipe.segmenter.backend_name;
 
     // Save quality alpha matte on first clean frame for exact Python-vs-Rust IoU/MAE parity
-    let alpha0 = pipe.segmenter.segment_alpha(&clean_frames[0], None, "quality");
+    let alpha0 = pipe
+        .segmenter
+        .segment_alpha(&clean_frames[0], None, "quality");
     let alpha_path = out_dir.join("alpha_matte.png");
     save_alpha_png(&alpha0, w, h, &alpha_path)?;
 
@@ -216,7 +221,11 @@ fn run_bench(in_dir: &Path, out_dir: &Path, backend: &str) -> Result<Value, Stri
     for (ename, use_noisy, cfg_val) in &specs {
         pipe.reset();
         let cfg = CameraEffectsConfig::from_json_value(cfg_val);
-        let src_frames = if *use_noisy { &noisy_frames } else { &clean_frames };
+        let src_frames = if *use_noisy {
+            &noisy_frames
+        } else {
+            &clean_frames
+        };
 
         // 2 warmup frames
         for wf in src_frames.iter().take(2) {
@@ -272,7 +281,11 @@ fn run_hold(backend: &str, width: usize, height: usize, frames: usize) -> Result
     for _ in 0..frames.max(1) {
         std::hint::black_box(pipe.process_frame(&frame, &cfg));
     }
-    println!("READY {} rss_kb={}", pipe.segmenter.backend_name, read_self_rss_kb());
+    println!(
+        "READY {} rss_kb={}",
+        pipe.segmenter.backend_name,
+        read_self_rss_kb()
+    );
     let _ = std::io::stdout().flush();
     loop {
         std::thread::sleep(Duration::from_millis(200));
@@ -341,6 +354,8 @@ fn run_stream(
         .spawn()
         .map_err(|e| format!("failed launching ffmpeg v4l2loopback writer: {e}"))?;
 
+    // Preview frames go to stdout (unused otherwise in stream mode); daemon reads them.
+    let mut preview = preview::PreviewSender::spawn(std::io::stdout(), width, height);
     let frame_bytes = width * height * 3;
     let mut raw_buf = vec![0u8; frame_bytes];
     let mut last_cfg_poll = Instant::now() - Duration::from_secs(5);
@@ -359,6 +374,7 @@ fn run_stream(
             }
             if let Some(frame) = RgbFrame::from_rgb_vec(width, height, raw_buf.clone()) {
                 let processed = pipe.process_frame(&frame, &cam_cfg);
+                preview.offer(&processed.data);
                 let yuyv = processed.to_yuyv();
                 if stdin.write_all(&yuyv).is_err() {
                     break;
@@ -673,7 +689,16 @@ fn main() -> ExitCode {
             height,
             fps,
             backend,
-        } => run_stream(&input, &output, config.as_deref(), width, height, fps, &backend).map(|()| None),
+        } => run_stream(
+            &input,
+            &output,
+            config.as_deref(),
+            width,
+            height,
+            fps,
+            &backend,
+        )
+        .map(|()| None),
         WorkerCmd::Hold {
             backend,
             width,
