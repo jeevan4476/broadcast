@@ -469,3 +469,64 @@ describe("createTrayController with live mock HTTP backend", () => {
     ctrl.destroy();
   });
 });
+
+describe("report view-models (mic compare, live meters, chips)", () => {
+  const R = require("../ui/report.js");
+  const res = {
+    noise_floor_reduction_db: 12,
+    raw_rms_db: -30,
+    processed_rms_db: -42,
+    duration_sec: 5,
+    quality_raw: { noise_floor_dbfs: -38.2, score_0_100: 52, voice_snr_db: 14, verdict: "poor" },
+    quality: { noise_floor_dbfs: -73.9, score_0_100: 86, voice_snr_db: 38.5, verdict: "studio" },
+  };
+
+  test("mic compare badge shows noise floor and score before -> after", () => {
+    expect(R.micCompareBadge(res)).toBe("Noise floor −38 → −74 dBFS · Score 52 → 86");
+    expect(R.micCompareInfo(res)).toContain("Voice SNR 38.5 dB (studio)");
+  });
+
+  test("badge falls back when the daemon returns no quality", () => {
+    expect(R.micCompareBadge({ noise_floor_reduction_db: 7 })).toBe("−7 dB noise");
+  });
+
+  test("live meter: dual bar fills and noise-removed chip", () => {
+    const m = R.liveMeter({ running: true, input_dbfs: -45, output_dbfs: -90, noise_removed_db: 32.4, vad: true });
+    expect(m.inPct).toBeCloseTo(50);
+    expect(m.outPct).toBe(0);
+    expect(m.chip).toBe("−32 dB noise removed");
+    expect(m.vad).toBe(true);
+    expect(R.liveMeter({ running: false, noise_removed_db: 30 }).chip).toBe("");
+    // old daemons without the additive keys still render
+    expect(R.liveMeter({ running: true, meter: { input_rms_db: -30, output_rms_db: -60 } }).inPct).toBeCloseTo(66.67, 1);
+  });
+
+  test("face chip and file quality text", () => {
+    expect(R.faceChipText({ running: true, face_backend: "onnx_face_mesh_cuda", fps: 46.8 })).toBe(
+      "face: onnx_face_mesh_cuda · 47 fps"
+    );
+    expect(R.faceChipText({ running: false })).toBe("");
+    expect(R.fileQualityText({ quality: { score_0_100: 81, verdict: "good", voice_snr_db: 30, noise_floor_dbfs: -61 } })).toContain(
+      "81/100 (good)"
+    );
+    expect(R.fileQualityText({})).toBe("");
+  });
+
+  test("file compare mode picks audio A/B or video thumbnails only when completed", () => {
+    expect(R.fileCompareMode({ status: "completed", media_kind: "audio", output_path: "/o.wav" })).toBe("audio");
+    expect(R.fileCompareMode({ status: "completed", media_kind: "video", output_path: "/o.mp4" })).toBe("video");
+    expect(R.fileCompareMode({ status: "running", media_kind: "audio", output_path: "/o.wav" })).toBe("");
+  });
+
+  test("debounce coalesces rapid calls into one trailing call", () => {
+    const calls = [];
+    let pending = null;
+    const timers = { set: (f) => ((pending = f), 1), clear: () => (pending = null) };
+    const d = R.debounce((v) => calls.push(v), 150, timers);
+    d(1);
+    d(2);
+    d(3);
+    pending();
+    expect(calls).toEqual([3]);
+  });
+});

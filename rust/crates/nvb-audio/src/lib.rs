@@ -4,6 +4,7 @@ pub mod dsp;
 pub mod engine;
 pub mod file_processor;
 pub mod mic_test;
+pub mod quality;
 
 use std::collections::HashMap;
 
@@ -16,6 +17,7 @@ pub use file_processor::{
     has_enabled_video_effects, FileJobState, FileProcessor, AUDIO_EXTENSIONS, VIDEO_EXTENSIONS,
 };
 pub use mic_test::{process_recorded, record_mic_test, MicTestResult};
+pub use quality::{analyze as analyze_quality, QualityReport};
 
 pub use nvb_core::api_contract::AudioMeterReading;
 pub use nvb_core::routing::{

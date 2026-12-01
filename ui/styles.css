@@ -1177,3 +1177,19 @@ input[type="range"].nv-slider-warmth {
   opacity: 1;
   transform: translateY(0);
 }
+
+/* Live input/output suppression meter */
+.dual-meter { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.dual-meter-bar { flex: 1; height: 5px; border-radius: 3px; background: var(--bg-waveform); overflow: hidden; position: relative; }
+.dual-meter-bar i { display: block; height: 100%; width: 0; transition: width 0.12s linear; }
+.dual-in i { background: #6b6c6c; }
+.dual-out i { background: #76b900; }
+.noise-chip { min-width: 128px; text-align: right; font-size: 11px; color: #76b900; font-variant-numeric: tabular-nums; }
+.noise-chip.vad { text-shadow: 0 0 6px rgba(118, 185, 0, 0.6); }
+
+.file-compare { margin-top: 12px; }
+.file-compare-audio { gap: 8px; }
+.file-compare-video { gap: 12px; }
+.file-compare-video figure { margin: 0; flex: 1; text-align: center; }
+.file-compare-video img { width: 100%; border-radius: var(--radius-sm); background: var(--bg-waveform); min-height: 60px; }
+.file-compare-video figcaption { font-size: 11px; color: var(--text-secondary); margin-top: 4px; }

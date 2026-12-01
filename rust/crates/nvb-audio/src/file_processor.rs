@@ -39,6 +39,9 @@ pub struct FileJobState {
     pub output_path: String,
     pub media_kind: String,
     pub message: String,
+    /// Before/after voice quality (audio jobs only; additive field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<Value>,
 }
 
 impl Default for FileJobState {
@@ -51,6 +54,7 @@ impl Default for FileJobState {
             output_path: String::new(),
             media_kind: String::new(),
             message: String::new(),
+            quality: None,
         }
     }
 }
@@ -340,6 +344,7 @@ impl FileProcessor {
                     output_path: output_path.unwrap_or("").to_string(),
                     media_kind: String::new(),
                     message: msg,
+                    quality: None,
                 };
                 self.update_state(|s| *s = st.clone());
                 return st;
@@ -495,6 +500,12 @@ impl FileProcessor {
             self.update_state(|s| s.progress = pct);
         }
 
+        let report = crate::quality::analyze(
+            &crate::pcm16_to_f32(&raw),
+            &crate::pcm16_to_f32(&cleaned),
+            SAMPLE_RATE,
+        );
+        self.update_state(|s| s.quality = serde_json::to_value(&report).ok());
         write_wav_mono16(out_wav, &cleaned, SAMPLE_RATE)
             .map_err(|e| format!("failed writing cleaned WAV: {e}"))?;
         Ok(true)

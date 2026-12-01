@@ -264,7 +264,7 @@ fn run_bench(in_dir: &Path, out_dir: &Path, backend: &str) -> Result<Value, Stri
     Ok(json!({
         "status": "ok",
         "backend": seg_backend,
-        "face_backend": "ycbcr_skin_tracker",
+        "face_backend": pipe.analyzer.backend_name(),
         "resolution": format!("{w}x{h}"),
         "rss_kb": read_self_rss_kb(),
         "alpha_png": alpha_path.to_string_lossy(),

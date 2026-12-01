@@ -524,13 +524,11 @@
       inp.addEventListener("input", () => {
         valEl.textContent = inp.value;
       });
-      inp.addEventListener("change", async () => {
-        await apiPost("/api/camera/v4l2", {
-          device: data.device,
-          control: c.name,
-          value: Number(inp.value),
-        });
-      });
+      const send = NvbReport.debounce(
+        (v) => apiPost("/api/camera/v4l2", { device: data.device, control: c.name, value: Number(v) }),
+        150
+      );
+      inp.addEventListener("input", () => send(inp.value));
       grid.appendChild(row);
     });
   }
@@ -569,6 +567,9 @@
     });
   }
 
+  let thumbKey = "";
+  let fileCompare = null;
+
   // ==================== LIVE SSE TELEMETRY ====================
   function connectEvents() {
     const es = new EventSource(`${API_URL}/api/events?token=${encodeURIComponent(API_TOKEN)}`);
@@ -600,6 +601,11 @@
           : "Virtual mic inactive";
         micSub.classList.toggle("active", Boolean(t.mic.running));
         updateMeterPills("mic-meter-pills", "mic-meter-db", t.mic.meter?.output_rms_db ?? -90);
+        const lm = NvbReport.liveMeter(t.mic);
+        $("mic-in-bar").style.width = `${lm.inPct}%`;
+        $("mic-out-bar").style.width = `${lm.outPct}%`;
+        $("mic-noise-chip").textContent = lm.chip;
+        $("mic-noise-chip").classList.toggle("vad", lm.vad);
 
         // Speaker meter & state
         $("spk-master-toggle").checked = Boolean(t.speaker.running);
@@ -639,6 +645,7 @@
             fast_portrait: "Fallback",
           };
           $("cam-backend-chip").textContent = segLabels[t.camera.segmentation_backend] || t.camera.segmentation_backend;
+          $("cam-face-chip").textContent = NvbReport.faceChipText(t.camera);
           $("cam-vcam-chip").textContent = t.camera.output ? `Virtual Cam: ${t.camera.output}` : "Preview Only (no v4l2loopback)";
         }
 
@@ -653,7 +660,23 @@
             $("file-progress-pct").textContent = `${Math.round(fj.progress || 0)}%`;
             $("file-progress-msg").textContent = fj.message || fj.status;
           }
+          const fq = NvbReport.fileQualityText(fj);
+          $("file-quality").textContent = fq;
+          $("file-quality").style.display = fq ? "block" : "none";
           $("btn-file-cancel").style.display = fj.active ? "inline-block" : "none";
+          const cmp = NvbReport.fileCompareMode(fj);
+          $("file-compare").style.display = cmp ? "block" : "none";
+          $("file-compare-audio").style.display = cmp === "audio" ? "flex" : "none";
+          $("file-compare-video").style.display = cmp === "video" ? "flex" : "none";
+          if (cmp === "video" && thumbKey !== fj.output_path) {
+            thumbKey = fj.output_path;
+            const q = `token=${encodeURIComponent(API_TOKEN)}&t=${Date.now()}`;
+            $("file-thumb-in").src = `${API_URL}/api/files/thumbnail?which=input&${q}`;
+            $("file-thumb-out").src = `${API_URL}/api/files/thumbnail?which=output&${q}`;
+          }
+          if (cmp === "audio") {
+            fileCompare = { input: fj.input_path, output: fj.output_path };
+          }
           if (fj.status === "completed" && fj.output_path) {
             lastCompletedOutput = fj.output_path;
             $("btn-file-reveal").style.display = "inline-block";
@@ -739,21 +762,17 @@
       micTestResult = res;
       $("btn-mic-play").disabled = false;
       $("btn-mic-stop").disabled = false;
-      $("mic-test-badge").textContent = `-${res.noise_floor_reduction_db} dB noise`;
+      $("mic-test-badge").textContent = NvbReport.micCompareBadge(res);
       $("mic-test-badge").classList.add("ok");
-      $("mic-test-info").textContent = `Raw: ${res.raw_rms_db} dBFS  |  Broadcast: ${res.processed_rms_db} dBFS (${res.duration_sec}s)`;
-      const useProc = $("mic-test-ab-toggle").checked;
-      drawWaveform("mic-waveform-canvas", useProc ? res.processed_waveform : res.raw_waveform, useProc ? "#76b900" : "#acadad");
+      $("mic-test-info").textContent = NvbReport.micCompareInfo(res);
+      drawWaveform("mic-waveform-raw-canvas", res.raw_waveform, "#acadad");
+      drawWaveform("mic-waveform-canvas", res.processed_waveform, "#76b900");
     });
 
     $("mic-test-ab-toggle").addEventListener("change", () => {
-      if (!micTestResult) return;
-      const useProc = $("mic-test-ab-toggle").checked;
-      drawWaveform(
-        "mic-waveform-canvas",
-        useProc ? micTestResult.processed_waveform : micTestResult.raw_waveform,
-        useProc ? "#76b900" : "#acadad"
-      );
+      // A/B only selects which clip Play uses; both waveforms stay visible.
+      $("mic-waveform-raw-canvas").style.opacity = $("mic-test-ab-toggle").checked ? "0.45" : "1";
+      $("mic-waveform-canvas").style.opacity = $("mic-test-ab-toggle").checked ? "1" : "0.45";
     });
 
     $("btn-mic-play").addEventListener("click", () => {
@@ -762,6 +781,12 @@
       apiPost("/api/audio/play", { path: useProc ? micTestResult.processed_wav_path : micTestResult.raw_wav_path });
     });
     $("btn-mic-stop").addEventListener("click", () => apiPost("/api/audio/stop-play"));
+    $("btn-file-play-orig").addEventListener("click", () => {
+      if (fileCompare) apiPost("/api/audio/play", { path: fileCompare.input });
+    });
+    $("btn-file-play-proc").addEventListener("click", () => {
+      if (fileCompare) apiPost("/api/audio/play", { path: fileCompare.output });
+    });
 
     // Speaker Sample Test
     async function loadAndPlaySpeakerSample(playNow) {

@@ -127,6 +127,12 @@
                     <div class="audio-meter-pills" id="mic-meter-pills"></div>
                     <span class="meter-db" id="mic-meter-db">-90 dB</span>
                   </div>
+                  <!-- Live suppression: input (grey) vs output (green) -->
+                  <div class="dual-meter" title="Input (grey) vs output (green)">
+                    <div class="dual-meter-bar dual-in"><i id="mic-in-bar"></i></div>
+                    <div class="dual-meter-bar dual-out"><i id="mic-out-bar"></i></div>
+                    <span class="noise-chip" id="mic-noise-chip"></span>
+                  </div>
 
                   <div class="effects-heading">EFFECTS</div>
                   <div class="effects-stack" id="mic-effects-list"></div>
@@ -201,8 +207,11 @@
                   <span class="badge-pill" id="mic-test-badge">Ready</span>
                 </div>
 
-                <div class="waveform-well">
-                  <canvas id="mic-waveform-canvas" width="540" height="110"></canvas>
+                <div class="waveform-well waveform-well-sm" title="Raw">
+                  <canvas id="mic-waveform-raw-canvas" width="540" height="80"></canvas>
+                </div>
+                <div class="waveform-well waveform-well-sm" title="Processed">
+                  <canvas id="mic-waveform-canvas" width="540" height="80"></canvas>
                 </div>
 
                 <div class="studio-controls">
@@ -335,6 +344,7 @@
                     <span class="stage-chip" id="cam-fps-chip">0.0 FPS</span>
                     <span class="stage-chip stage-chip-green" id="cam-backend-chip">RVM CUDA</span>
                     <span class="stage-chip" id="cam-vcam-chip">Preview Only</span>
+                    <span class="stage-chip" id="cam-face-chip"></span>
                   </div>
 
                   <!-- Split-Screen Labels & Draggable Curtain -->
@@ -431,6 +441,17 @@
                   <span id="file-progress-msg">Processing...</span>
                   <span id="file-progress-pct">0%</span>
                 </div>
+                <div class="studio-footnote" id="file-quality" style="display:none;"></div>
+                <div class="file-compare" id="file-compare" style="display:none;">
+                  <div class="file-compare-audio" id="file-compare-audio" style="display:none;">
+                    <button class="nv-btn" id="btn-file-play-orig">Play original</button>
+                    <button class="nv-btn" id="btn-file-play-proc">Play processed</button>
+                  </div>
+                  <div class="file-compare-video" id="file-compare-video" style="display:none;">
+                    <figure><img id="file-thumb-in" alt="Source frame" /><figcaption>Source</figcaption></figure>
+                    <figure><img id="file-thumb-out" alt="Processed frame" /><figcaption>Processed</figcaption></figure>
+                  </div>
+                </div>
               </div>
 
               <div class="studio-controls" style="margin-top:16px;">
@@ -511,6 +532,7 @@
     <div class="toast" id="toast"></div>
   </div>
 
+  <script src="report.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>

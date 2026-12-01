@@ -77,6 +77,16 @@ pub struct AudioStreamTelemetry {
     pub backend: String,
     pub is_default: bool,
     pub meter: AudioMeterReading,
+    /// Additive live-suppression readouts (mic only; omitted when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_dbfs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_dbfs: Option<f64>,
+    /// Rolling 1 s mean of input-minus-output level while the stream runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_removed_db: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vad: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -238,12 +248,20 @@ mod tests {
                     backend: "dsp".to_string(),
                     is_default: false,
                     meter: AudioMeterReading::default(),
+                    input_dbfs: None,
+                    output_dbfs: None,
+                    noise_removed_db: None,
+                    vad: None,
                 },
                 speaker: AudioStreamTelemetry {
                     running: false,
                     backend: "dsp".to_string(),
                     is_default: false,
                     meter: AudioMeterReading::default(),
+                    input_dbfs: None,
+                    output_dbfs: None,
+                    noise_removed_db: None,
+                    vad: None,
                 },
                 camera: CameraTelemetry {
                     running: false,

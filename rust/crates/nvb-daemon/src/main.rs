@@ -150,7 +150,7 @@ impl CameraController {
             cfg.camera.width, cfg.camera.height, cfg.camera.fps
         );
         self.segmentation_backend = cfg.segmentation_backend.clone();
-        self.face_backend = "worker".to_string();
+        self.face_backend = expected_face_backend();
         self.last_error.clear();
 
         // Spawn isolated camera worker (`NVB_CAMERA_WORKER` override or sibling `nvb-camera-worker`)
@@ -300,6 +300,17 @@ impl Drop for CameraController {
     }
 }
 
+/// Face backend the camera worker will pick: the ONNX face mesh when its model is
+/// installed (the worker falls back to the skin tracker if ONNX Runtime is missing).
+fn expected_face_backend() -> String {
+    let model = nvb_video::face::landmark_model_path(&nvb_core::models::models_dir());
+    if model.is_file() {
+        "onnx_face_mesh".to_string()
+    } else {
+        "ycbcr_skin_tracker".to_string()
+    }
+}
+
 struct CachedSystemState {
     devices: DevicesPayload,
     capabilities: Value,
@@ -366,6 +377,8 @@ struct AppState {
     models_dir: PathBuf,
     files: FileProcessor,
     cache: RwLock<CachedSystemState>,
+    /// `(time, noise_reduction_db)` samples for the rolling 1 s mic suppression readout.
+    mic_nr_window: Mutex<std::collections::VecDeque<(Instant, f64)>>,
 }
 
 impl AppState {
@@ -405,6 +418,7 @@ impl AppState {
             models_dir: nvb_core::models::models_dir(),
             files: FileProcessor::new(),
             cache: RwLock::new(CachedSystemState::default()),
+            mic_nr_window: Mutex::new(std::collections::VecDeque::new()),
         })
     }
 
@@ -477,6 +491,27 @@ impl AppState {
         }
     }
 
+    /// Mean of the last second of `noise_reduction_db` samples (0 when stopped).
+    fn rolling_noise_removed(&self, running: bool, sample: f64) -> f64 {
+        let Ok(mut w) = self.mic_nr_window.lock() else {
+            return 0.0;
+        };
+        if !running {
+            w.clear();
+            return 0.0;
+        }
+        let now = Instant::now();
+        w.push_back((now, sample));
+        while w
+            .front()
+            .is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(1))
+        {
+            w.pop_front();
+        }
+        let mean = w.iter().map(|(_, v)| v).sum::<f64>() / w.len() as f64;
+        (mean * 10.0).round() / 10.0
+    }
+
     fn telemetry(&self) -> TelemetrySnapshot {
         let cfg = self.config.read().map(|c| c.clone()).unwrap_or_default();
         let (mic_def, spk_def, gpu, sig) = self
@@ -499,18 +534,29 @@ impl AppState {
             .unwrap_or_else(|_| CameraController::default().telemetry(&cfg));
 
         let active_backend = self.audio.active_backend().to_string();
+        let mic_running = self.audio.mic_running();
+        let mic_meter = self.audio.mic_meter();
+        let removed = self.rolling_noise_removed(mic_running, mic_meter.noise_reduction_db);
         TelemetrySnapshot {
             mic: AudioStreamTelemetry {
-                running: self.audio.mic_running(),
+                running: mic_running,
                 backend: active_backend.clone(),
                 is_default: mic_def,
-                meter: self.audio.mic_meter(),
+                input_dbfs: Some(mic_meter.input_rms_db),
+                output_dbfs: Some(mic_meter.output_rms_db),
+                noise_removed_db: Some(removed),
+                vad: Some(mic_meter.speech_prob >= 0.5),
+                meter: mic_meter,
             },
             speaker: AudioStreamTelemetry {
                 running: self.audio.speaker_running(),
                 backend: active_backend,
                 is_default: spk_def,
                 meter: self.audio.speaker_meter(),
+                input_dbfs: None,
+                output_dbfs: None,
+                noise_removed_db: None,
+                vad: None,
             },
             camera: cam_tel,
             gpu,
@@ -1116,6 +1162,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/camera/start", post(post_camera_start))
         .route("/api/camera/stop", post(post_camera_stop))
         .route("/api/camera/config", post(post_camera_config))
+        .route("/api/files/thumbnail", get(routes::files::get_thumbnail))
         .route("/api/files/start", post(post_files_start))
         .route("/api/files/cancel", post(post_files_cancel))
         .fallback(not_found)
@@ -1489,5 +1536,22 @@ mod tests {
 
         server.abort();
         let _ = fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn mic_telemetry_adds_live_keys_without_touching_oracle_keys() {
+        let cfg = std::env::temp_dir().join(format!("nvb_tel_{}.json", std::process::id()));
+        let st = AppState::new(cfg, "t".into());
+        let v = serde_json::to_value(st.telemetry()).unwrap();
+        let mic = v["mic"].as_object().unwrap();
+        for k in ["running", "backend", "is_default", "meter"] {
+            assert!(mic.contains_key(k), "oracle key {k} missing");
+        }
+        for k in ["input_dbfs", "output_dbfs", "noise_removed_db", "vad"] {
+            assert!(mic.contains_key(k), "new key {k} missing");
+        }
+        assert_eq!(mic["noise_removed_db"], 0.0);
+        assert_eq!(mic["vad"], false);
+        assert!(!v["speaker"].as_object().unwrap().contains_key("vad"));
     }
 }

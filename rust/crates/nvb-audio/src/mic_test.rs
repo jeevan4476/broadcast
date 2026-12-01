@@ -31,9 +31,10 @@ pub struct MicTestResult {
     pub noise_floor_reduction_db: f64,
     pub raw_waveform: Vec<f64>,
     pub processed_waveform: Vec<f64>,
-    /// Placeholder for Task C1's `QualityReport`; always `None` (serialized `null`) for now.
-    /// Swap the type to `Option<QualityReport>` when C1 lands.
-    pub quality: Option<serde_json::Value>,
+    /// No-reference voice quality of the processed clip (see `quality`).
+    pub quality: Option<crate::quality::QualityReport>,
+    /// Same analysis of the unprocessed clip (baseline for before/after display).
+    pub quality_raw: Option<crate::quality::QualityReport>,
 }
 
 /// Default output dir, same as Python: `<tmp>/nv-broadcast-test`.
@@ -84,7 +85,8 @@ pub fn finish_mic_test(
         noise_floor_reduction_db: round_to((raw_rms - proc_rms).max(0.0), 1),
         raw_waveform: compute_waveform_peaks(&raw_bytes, WAVEFORM_POINTS),
         processed_waveform: compute_waveform_peaks(&proc_bytes, WAVEFORM_POINTS),
-        quality: None,
+        quality: Some(crate::quality::analyze(raw, processed, SAMPLE_RATE)),
+        quality_raw: Some(crate::quality::analyze(raw, raw, SAMPLE_RATE)),
     })
 }
 
@@ -229,10 +231,11 @@ mod tests {
             "raw_waveform",
             "processed_waveform",
             "quality",
+            "quality_raw",
         ] {
             assert!(v.get(k).is_some(), "missing {k}");
         }
-        assert!(v["quality"].is_null());
+        assert!(v["quality"]["score_0_100"].is_u64());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
