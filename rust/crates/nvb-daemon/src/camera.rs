@@ -314,6 +314,11 @@ impl CameraController {
         }
     }
 
+    /// The virtual camera currently showing the standby picture.
+    pub fn standby_output(&self) -> Option<String> {
+        (self.state.is_standby() && self.worker.is_some()).then(|| self.active_output.clone())
+    }
+
     pub fn stop(&mut self, cfg: &BroadcastConfig) {
         self.last_error.clear();
         if self.keep_standby {

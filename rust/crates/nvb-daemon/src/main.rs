@@ -41,6 +41,7 @@ use tokio_stream::wrappers::IntervalStream;
 use tokio_stream::StreamExt;
 
 mod camera;
+mod pipewire_camera;
 mod routes;
 
 use camera::CameraController;
@@ -1120,8 +1121,13 @@ fn main() {
 
         if args.autostart || args.camera_standby {
             let cfg = state.config.read().map(|c| c.clone()).unwrap_or_default();
-            if let Ok(mut cam) = state.camera.lock() {
+            let output = state.camera.lock().ok().and_then(|mut cam| {
                 cam.start_standby(&cfg);
+                cam.standby_output()
+            });
+            // Only the login service repairs PipeWire; test daemons leave it alone.
+            if let Some(output) = output.filter(|_| args.autostart) {
+                std::thread::spawn(move || pipewire_camera::ensure_listed(&output));
             }
         }
 
