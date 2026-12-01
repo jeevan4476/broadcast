@@ -12,6 +12,8 @@ pub mod models;
 pub mod preview;
 pub mod pw_filter;
 pub mod routing;
+pub mod runtime_wheels;
+pub mod worker_stats;
 
 pub const APP_NAME: &str = "NVIDIA Broadcast (Linux)";
 pub const APP_VERSION: &str = "2.3.0-linux.1";

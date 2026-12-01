@@ -623,6 +623,8 @@
         if (t.camera.running) {
           const prefix = t.camera.on_demand_active && consumerNames ? `Auto-active (${consumerNames}) • ` : "";
           camSub.textContent = `${prefix}${t.camera.resolution || "Active"} • ${t.camera.output ? t.camera.output : "Live Preview"}`;
+        } else if (t.camera.last_error) {
+          camSub.textContent = `Camera error: ${t.camera.last_error}`;
         } else if (t.camera.standby_active && t.camera.on_demand) {
           camSub.textContent = "Standby • Auto-wakes when apps open virtual cam";
         } else {

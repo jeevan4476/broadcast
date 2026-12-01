@@ -3,53 +3,39 @@ set -euo pipefail
 
 SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
 SCRIPT_DIR="$(cd "$(dirname "${SCRIPT_PATH}")" && pwd)"
-export PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
 
-# Strangler-Fig engine selector: default to native Rust binaries when built,
-# with instant one-variable rollback (`NVB_ENGINE=python`); only the legacy
-# GTK fallback (`gui --gtk`) still routes to Python.
-if [[ "${NVB_ENGINE:-rust}" == "rust" ]]; then
-    RUST_CLI="${SCRIPT_DIR}/rust/target/release/nvb-cli"
-    if [[ ! -x "${RUST_CLI}" ]]; then
-        RUST_CLI="${SCRIPT_DIR}/rust/target/debug/nvb-cli"
+# --- deprecated legacy engine (NVB_ENGINE=python; removed together with nv_broadcast/) ---
+legacy_engine() {
+    echo "nv-broadcast: NVB_ENGINE=${NVB_ENGINE:-} is deprecated and will be removed; use the Rust engine." >&2
+    if [[ ! -d "${SCRIPT_DIR}/nv_broadcast" ]]; then
+        echo "nv-broadcast: the legacy engine is no longer shipped; unset NVB_ENGINE." >&2
+        exit 1
     fi
-    if [[ -x "${RUST_CLI}" ]]; then
-        use_rust=true
-        for arg in "$@"; do
-            case "${arg}" in
-                --gtk)
-                    use_rust=false
-                    break
-                    ;;
-            esac
-        done
-        if [[ "${use_rust}" == "true" ]]; then
-            exec "${RUST_CLI}" "$@"
-        fi
+    export PYTHONPATH="${SCRIPT_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
+    local local_venv="${SCRIPT_DIR}/.venv/bin/python"
+    local user_venv="${XDG_DATA_HOME:-$HOME/.local/share}/nv-broadcast/venv/bin/python"
+    local py
+    py="$(command -v python3 || echo /usr/bin/python3)"
+    if [[ -x "${local_venv}" ]]; then
+        py="${local_venv}"
+    elif [[ -x "${user_venv}" ]]; then
+        py="${user_venv}"
     fi
+    exec "${py}" -m nv_broadcast.cli "$@"
+}
+
+# --- hot path: Rust only -------------------------------------------------------------
+if [[ "${NVB_ENGINE:-rust}" == "python" ]]; then
+    legacy_engine "$@"
 fi
 
-LOCAL_VENV_PY="${SCRIPT_DIR}/.venv/bin/python"
-USER_VENV_PY="${XDG_DATA_HOME:-$HOME/.local/share}/nv-broadcast/venv/bin/python"
-
-# Prefer the Python 3.12 GPU/Neural AI venv (ONNX CUDA, MediaPipe, OpenCV, RNNoise)
-PYTHON_BIN="$(command -v python3 || echo /usr/bin/python3)"
-if [[ -x "${LOCAL_VENV_PY}" ]]; then
-    PYTHON_BIN="${LOCAL_VENV_PY}"
-elif [[ -x "${USER_VENV_PY}" ]]; then
-    PYTHON_BIN="${USER_VENV_PY}"
+RUST_CLI="${SCRIPT_DIR}/rust/target/release/nvb-cli"
+if [[ ! -x "${RUST_CLI}" ]]; then
+    RUST_CLI="${SCRIPT_DIR}/rust/target/debug/nvb-cli"
 fi
-
-# Only fall back to system Python if user explicitly asked for legacy --gtk
-if [[ "${1:-}" == "gui" ]]; then
-    for arg in "$@"; do
-        if [[ "${arg}" == "--gtk" ]]; then
-            if ! "${PYTHON_BIN}" -c "import gi" >/dev/null 2>&1; then
-                PYTHON_BIN="/usr/bin/python3"
-            fi
-            break
-        fi
-    done
+if [[ ! -x "${RUST_CLI}" ]]; then
+    echo "nv-broadcast: native binaries are not built yet." >&2
+    echo "Build them with:  (cd '${SCRIPT_DIR}/rust' && cargo build --release)" >&2
+    exit 1
 fi
-
-exec "${PYTHON_BIN}" -m nv_broadcast.cli "$@"
+exec "${RUST_CLI}" "$@"

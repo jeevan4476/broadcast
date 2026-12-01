@@ -76,6 +76,13 @@ pub fn models_dir() -> PathBuf {
     base.join("nv-broadcast").join("models")
 }
 
+/// Provisioned ONNX Runtime directory (`<data>/nv-broadcast/ort`, with `lib/` inside).
+pub fn ort_dir() -> PathBuf {
+    models_dir()
+        .parent()
+        .map_or_else(|| PathBuf::from("ort"), |p| p.join("ort"))
+}
+
 pub fn model_path(key: &str) -> Option<PathBuf> {
     find_model_spec(key).map(|spec| models_dir().join(spec.filename))
 }

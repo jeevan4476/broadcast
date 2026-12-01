@@ -18,6 +18,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -595,6 +596,68 @@ fn interleave_stereo_f32(left: &[f32], right: &[f32]) -> Vec<u8> {
         out.extend_from_slice(&right[i].clamp(-1.0, 1.0).to_le_bytes());
     }
     out
+}
+
+/// `pw-play` only reads libsndfile formats; decode anything else (MP3, M4A, video
+/// files) to a temporary WAV with ffmpeg first.
+fn playable_audio(path: &Path) -> Result<PathBuf, String> {
+    let direct = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ["wav", "flac", "ogg"].contains(&e.to_ascii_lowercase().as_str()));
+    if direct {
+        return Ok(path.to_path_buf());
+    }
+    let out = std::env::temp_dir().join(format!("nvb_playback_{}.wav", std::process::id()));
+    let status = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(path)
+        .arg("-vn")
+        .arg(&out)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("ffmpeg unavailable: {e}"))?;
+    if status.success() {
+        Ok(out)
+    } else {
+        Err(format!("Could not decode audio from {}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod playback_tests {
+    use super::*;
+
+    #[test]
+    fn mp3_is_decoded_and_wav_passes_through() {
+        let dir = std::env::temp_dir().join(format!("nvb_play_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("a.wav");
+        assert_eq!(playable_audio(&wav).unwrap(), wav);
+        assert!(playable_audio(&dir.join("missing.mp3")).is_err());
+        let mp3 = dir.join("a.mp3");
+        let made = Command::new("ffmpeg")
+            .args([
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=d=0.2",
+            ])
+            .arg(&mp3)
+            .status()
+            .is_ok_and(|s| s.success());
+        if made {
+            let out = playable_audio(&mp3).unwrap();
+            assert_eq!(&std::fs::read(&out).unwrap()[..4], b"RIFF");
+            let _ = std::fs::remove_file(out);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
 
 #[cfg(test)]
@@ -1340,8 +1403,13 @@ impl AudioEngine {
                 Err(e) => return (false, e),
             },
         };
+        let playable = match playable_audio(Path::new(path)) {
+            Ok(p) => p,
+            Err(e) => return (false, e),
+        };
         let child = Command::new("pw-play")
-            .args(["--target", &sink, path])
+            .args(["--target", &sink])
+            .arg(&playable)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

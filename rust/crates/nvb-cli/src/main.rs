@@ -120,6 +120,12 @@ enum Commands {
         /// Only this model key (default: all)
         #[arg(long)]
         model: Option<String>,
+        /// Also download and extract the ONNX Runtime GPU libraries (no Python needed)
+        #[arg(long)]
+        runtime: bool,
+        /// All models (the default; accepted for install-deps.sh)
+        #[arg(long)]
+        all: bool,
     },
     /// Configure speaker output and incoming audio effects
     Speaker {
@@ -369,6 +375,45 @@ fn read_self_rss_kb() -> u64 {
         }
     }
     0
+}
+
+fn daemon_state_file() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+        })
+        .join("nv-broadcast/daemon.json")
+}
+
+/// POST `/api/camera/<action>` to the daemon described by `state_file`.
+fn daemon_camera(state_file: &std::path::Path, action: &str) -> (bool, String) {
+    const NOT_RUNNING: &str =
+        "no running daemon; start one with `nv-broadcast serve --autostart --daemon-file`";
+    let Some(state) = std::fs::read_to_string(state_file)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    else {
+        return (false, NOT_RUNNING.to_string());
+    };
+    let (Some(url), Some(token)) = (state["url"].as_str(), state["token"].as_str()) else {
+        return (false, NOT_RUNNING.to_string());
+    };
+    let response = ureq::post(&format!("{url}/api/camera/{action}"))
+        .set(nvb_core::api_contract::AUTH_HEADER, token)
+        .set("Content-Type", "application/json")
+        .timeout(Duration::from_secs(10))
+        .send_string("{}")
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.into_string().map_err(|e| e.to_string()))
+        .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()));
+    match response {
+        Ok(v) => (
+            v["ok"].as_bool().unwrap_or(false),
+            v["message"].as_str().unwrap_or_default().to_string(),
+        ),
+        Err(e) => (false, format!("{NOT_RUNNING} ({e})")),
+    }
 }
 
 fn capabilities_payload() -> Value {
@@ -891,7 +936,11 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Commands::DownloadModels { model } => {
+        Commands::DownloadModels {
+            model,
+            runtime,
+            all: _,
+        } => {
             let dir = nvb_core::models::models_dir();
             let mut res = nvb_core::model_download::ensure_all_models(&dir, &|_, _, _| {});
             if let Some(m) = &model {
@@ -899,6 +948,18 @@ fn main() -> ExitCode {
                 if res.is_empty() {
                     let (ok, msg) = nvb_core::model_download::ensure_model(m, &dir, &|_, _| {});
                     res.push((Box::leak(m.clone().into_boxed_str()), ok, msg));
+                }
+            }
+            if runtime {
+                use nvb_core::model_download::install_runtime_wheel;
+                let ort = nvb_core::models::ort_dir();
+                for w in nvb_core::runtime_wheels::RUNTIME_WHEELS {
+                    eprintln!("runtime: {} ({:.0} MiB)", w.key, w.size_mb);
+                    let (ok, msg) = match install_runtime_wheel(w, w.url, &ort, &|_, _| {}) {
+                        Ok(()) => (true, format!("Installed into {}", ort.display())),
+                        Err(e) => (false, format!("Failed to install {}: {e}", w.key)),
+                    };
+                    res.push((w.key, ok, msg));
                 }
             }
             let payload = json!({
@@ -1254,11 +1315,16 @@ fn main() -> ExitCode {
                     format!("speaker FAILED: {m}")
                 });
             }
+            let mut camera_started = false;
             if want_cam {
-                lines.push(
-                    "camera FAILED: the camera pipeline runs inside nvb-daemon; use `nv-broadcast serve --autostart`"
-                        .to_string(),
-                );
+                // The camera pipeline lives in the daemon, so ask the running one.
+                let (ok, m) = daemon_camera(&daemon_state_file(), "start");
+                camera_started = ok;
+                lines.push(if ok {
+                    format!("camera: {m}")
+                } else {
+                    format!("camera FAILED: {m}")
+                });
             }
             println!("{}", lines.join("\n"));
             install_stop_handlers();
@@ -1271,13 +1337,16 @@ fn main() -> ExitCode {
                 std::thread::sleep(Duration::from_millis(200));
             }
             audio.stop_all();
+            if camera_started {
+                daemon_camera(&daemon_state_file(), "stop");
+            }
             ExitCode::SUCCESS
         }
         Commands::InstallDeps { .. } => {
             let script = repo_root().join("install-deps.sh");
             let fedora = "sudo dnf install akmod-v4l2loopback v4l2loopback v4l-utils ladspa-noise-suppression-for-voice";
             let load = "sudo modprobe v4l2loopback devices=1 video_nr=10 card_label=\"NVIDIA Broadcast Camera\" exclusive_caps=1";
-            let ort = format!("bash {} --ort", script.display());
+            let ort = format!("bash {} --models", script.display());
             if cli.json {
                 emit_json(&json!({
                     "script": script.to_string_lossy(),

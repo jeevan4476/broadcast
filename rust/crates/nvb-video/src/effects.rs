@@ -356,71 +356,157 @@ impl AutoFrameTracker {
 
 static ORT_ENV: OnceLock<Option<Environment>> = OnceLock::new();
 
+/// First `libonnxruntime.so*` regular file directly inside `dir`.
+fn lib_in_dir(dir: &Path) -> Option<PathBuf> {
+    let mut hits: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("libonnxruntime.so")
+        })
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    hits.sort();
+    hits.into_iter().next()
+}
+
+/// Paths of `libonnxruntime.so*` listed in `ldconfig -p` output.
+pub fn parse_ldconfig_ort(output: &str) -> Vec<PathBuf> {
+    output
+        .lines()
+        .filter(|l| l.trim_start().starts_with("libonnxruntime.so"))
+        .filter_map(|l| l.split("=>").nth(1))
+        .map(|p| PathBuf::from(p.trim()))
+        .collect()
+}
+
+/// Search order: `$ORT_DYLIB_PATH` -> `<ort_dir>/lib` (provisioned by
+/// `nvb-cli download-models --runtime`) -> system (`ldconfig -p` hits, then
+/// the standard library directories). Python site-packages are NOT searched.
+pub fn find_onnxruntime_dylib_in(
+    explicit: Option<&str>,
+    ort_dir: &Path,
+    ldconfig_hits: &[PathBuf],
+    system_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(p) = explicit
+        .map(|e| PathBuf::from(e.trim()))
+        .filter(|p| p.is_file())
+    {
+        return Some(p);
+    }
+    if let Some(p) = lib_in_dir(&ort_dir.join("lib")) {
+        return Some(p);
+    }
+    if let Some(p) = ldconfig_hits.iter().find(|p| p.is_file()) {
+        return Some(p.clone());
+    }
+    system_dirs.iter().find_map(|d| lib_in_dir(d))
+}
+
 /// Locate `libonnxruntime.so*` dynamically at runtime (zero build-time ONNX dependency).
 pub fn find_onnxruntime_dylib() -> Option<PathBuf> {
-    if let Ok(explicit) = env::var("ORT_DYLIB_PATH") {
-        let p = PathBuf::from(explicit.trim());
-        if p.is_file() {
-            return Some(p);
-        }
+    let explicit = env::var("ORT_DYLIB_PATH").ok();
+    let ort_dir = nvb_core::models::ort_dir();
+    // Only consult ldconfig when the cheaper locations miss.
+    if let Some(p) = find_onnxruntime_dylib_in(explicit.as_deref(), &ort_dir, &[], &[]) {
+        return Some(p);
     }
-
-    let mut search_dirs: Vec<PathBuf> = vec![
+    let ld = std::process::Command::new("ldconfig")
+        .arg("-p")
+        .output()
+        .map(|o| parse_ldconfig_ort(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+    let sys = [
         PathBuf::from("/usr/lib64"),
         PathBuf::from("/usr/lib"),
         PathBuf::from("/usr/local/lib"),
     ];
+    find_onnxruntime_dylib_in(None, &ort_dir, &ld, &sys).or_else(|| {
+        let exe = env::current_exe().ok()?;
+        let data_dir = ort_dir.parent()?;
+        legacy_python_ort_dirs(&exe, data_dir)
+            .iter()
+            .find_map(|d| lib_in_dir(d))
+    })
+}
 
-    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
-            search_dirs.push(PathBuf::from(xdg).join("nv-broadcast/venv/lib"));
-        }
+/// `onnxruntime/capi` directories of earlier Python installs, used only when nothing
+/// else provides the library, so existing setups keep GPU effects.
+fn legacy_python_ort_dirs(exe: &Path, data_dir: &Path) -> Vec<PathBuf> {
+    let mut venvs = vec![data_dir.join("venv")];
+    for dir in exe.ancestors().skip(1) {
+        venvs.push(dir.join(".venv"));
+        venvs.push(dir.join("Broadcast/.venv"));
     }
-    if let Ok(home) = env::var("HOME") {
-        search_dirs.push(PathBuf::from(&home).join(".local/share/nv-broadcast/venv/lib"));
-    }
-    if let Ok(cwd) = env::current_dir() {
-        search_dirs.push(cwd.join(".venv/lib"));
-        if let Some(parent) = cwd.parent() {
-            search_dirs.push(parent.join("Broadcast/.venv/lib"));
-            search_dirs.push(parent.join(".venv/lib"));
-        }
-    }
-
-    for dir in search_dirs {
-        if !dir.is_dir() {
+    let mut found = Vec::new();
+    for venv in venvs {
+        let Ok(entries) = std::fs::read_dir(venv.join("lib")) else {
             continue;
-        }
-        // Check direct libonnxruntime.so*
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("libonnxruntime.so") && p.is_file() {
-                    return Some(p);
-                }
-                // Check python3.X/site-packages/onnxruntime/capi/libonnxruntime.so*
-                if name.starts_with("python3.") && p.is_dir() {
-                    let capi = p.join("site-packages/onnxruntime/capi");
-                    if let Ok(c_entries) = fs::read_dir(&capi) {
-                        for ce in c_entries.flatten() {
-                            let cname = ce.file_name().to_string_lossy().into_owned();
-                            if cname.starts_with("libonnxruntime.so") && ce.path().is_file() {
-                                return Some(ce.path());
-                            }
-                        }
-                    }
-                }
+        };
+        for e in entries.flatten() {
+            let capi = e.path().join("site-packages/onnxruntime/capi");
+            if capi.is_dir() {
+                found.push(capi);
             }
         }
     }
-    None
+    found
+}
+
+/// Directories holding CUDA/cuDNN libraries that ship next to `dylib`.
+fn cuda_library_dirs(dylib: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(dir) = dylib.parent() {
+        // `download-models --runtime` layout: <ort>/lib and <ort>/cuda.
+        dirs.extend(dir.parent().map(|p| p.join("cuda")));
+        // Wheel layout: site-packages/onnxruntime/capi and site-packages/nvidia/*/lib.
+        if let Some(nvidia) = dir.ancestors().nth(2).map(|p| p.join("nvidia")) {
+            if let Ok(entries) = std::fs::read_dir(nvidia) {
+                dirs.extend(entries.flatten().map(|e| e.path().join("lib")));
+            }
+        }
+    }
+    dirs.retain(|d| d.is_dir());
+    dirs
+}
+
+/// Load bundled CUDA libraries so the CUDA provider can resolve them (the equivalent of
+/// Python's `onnxruntime.preload_dlls()`). Libraries depend on each other, so retry
+/// until a pass makes no progress.
+fn preload_cuda_libraries(dylib: &Path) {
+    let mut pending: Vec<std::ffi::CString> = cuda_library_dirs(dylib)
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|rd| rd.flatten().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("lib") && n.contains(".so"))
+        })
+        .filter_map(|p| std::ffi::CString::new(p.into_os_string().into_encoded_bytes()).ok())
+        .collect();
+    loop {
+        let before = pending.len();
+        pending.retain(|path| {
+            // SAFETY: `path` is a valid NUL-terminated string; the handle is kept open
+            // for the life of the process on purpose.
+            unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) }.is_null()
+        });
+        if pending.is_empty() || pending.len() == before {
+            break;
+        }
+    }
 }
 
 pub(crate) fn get_ort_env() -> Option<&'static Environment> {
     ORT_ENV
         .get_or_init(|| {
             let dylib = find_onnxruntime_dylib()?;
+            preload_cuda_libraries(&dylib);
             ort::init_from(&dylib).ok()?.build().ok()
         })
         .as_ref()
@@ -487,16 +573,20 @@ impl PortraitSegmenter {
 
         // 1. Try RTX CUDA first unless CPU was explicitly requested
         if matches!(preferred, "auto" | "rvm_cuda" | "onnx_cuda") {
-            if let Ok(builder) = Session::builder(ort_env) {
-                if let Ok(mut builder) = builder
-                    .with_execution_providers([ep::CUDA::default().build().error_on_failure()])
-                {
-                    if let Ok(sess) = builder.commit_from_file(&rvm_path) {
-                        self.session = Some(sess);
-                        self.backend_name = "rvm_cuda";
-                        return;
-                    }
+            let cuda = Session::builder(ort_env)
+                .map_err(|e| e.to_string())
+                .and_then(|b| {
+                    b.with_execution_providers([ep::CUDA::default().build().error_on_failure()])
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|mut b| b.commit_from_file(&rvm_path).map_err(|e| e.to_string()));
+            match cuda {
+                Ok(sess) => {
+                    self.session = Some(sess);
+                    self.backend_name = "rvm_cuda";
+                    return;
                 }
+                Err(e) => eprintln!("CUDA unavailable, using CPU: {e}"),
             }
         }
 
@@ -1366,5 +1456,70 @@ mod tests {
         }
         assert!((pipe.tracker.cx - 0.3).abs() < 0.05, "{}", pipe.tracker.cx);
         assert!((pipe.tracker.cy - 0.4).abs() < 0.05, "{}", pipe.tracker.cy);
+    }
+
+    #[test]
+    fn ort_search_order_env_then_provisioned_then_system_never_python() {
+        let root = std::env::temp_dir().join(format!("nvb_ort_order_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ort = root.join("ort");
+        fs::create_dir_all(ort.join("lib")).unwrap();
+        let sys = root.join("sys");
+        fs::create_dir_all(&sys).unwrap();
+        let venv = root.join("venv/lib/python3.12/site-packages/onnxruntime/capi");
+        fs::create_dir_all(&venv).unwrap();
+        fs::write(venv.join("libonnxruntime.so.1"), b"x").unwrap();
+        let explicit = root.join("custom.so");
+        fs::write(&explicit, b"x").unwrap();
+        let provisioned = ort.join("lib/libonnxruntime.so.1.22.0");
+        fs::write(&provisioned, b"x").unwrap();
+        let system = sys.join("libonnxruntime.so");
+        fs::write(&system, b"x").unwrap();
+        let sys_dirs = [sys.clone()];
+
+        let f = |e: Option<&str>| find_onnxruntime_dylib_in(e, &ort, &[], &sys_dirs);
+        assert_eq!(f(Some(explicit.to_str().unwrap())), Some(explicit.clone()));
+        assert_eq!(f(Some("/nonexistent/x.so")), Some(provisioned.clone()));
+        fs::remove_file(&provisioned).unwrap();
+        assert_eq!(f(None), Some(system.clone()));
+        fs::remove_file(&system).unwrap();
+        assert_eq!(f(None), None, "python site-packages must not be scanned");
+
+        let hit = root.join("ld/libonnxruntime.so.1");
+        fs::create_dir_all(hit.parent().unwrap()).unwrap();
+        fs::write(&hit, b"x").unwrap();
+        assert_eq!(
+            find_onnxruntime_dylib_in(None, &ort, std::slice::from_ref(&hit), &[]),
+            Some(hit)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ldconfig_output_is_parsed() {
+        let out = "	libonnxruntime.so.1 (libc6,x86-64) => /usr/lib64/libonnxruntime.so.1
+	libfoo.so (libc6) => /usr/lib/libfoo.so
+";
+        assert_eq!(
+            parse_ldconfig_ort(out),
+            vec![PathBuf::from("/usr/lib64/libonnxruntime.so.1")]
+        );
+    }
+
+    #[test]
+    fn legacy_venv_and_cuda_dirs_are_located() {
+        let root = std::env::temp_dir().join(format!("nvb_ortfs_{}", std::process::id()));
+        let site = root.join("Broadcast/.venv/lib/python3.12/site-packages");
+        let capi = site.join("onnxruntime/capi");
+        std::fs::create_dir_all(&capi).unwrap();
+        std::fs::create_dir_all(site.join("nvidia/cu13/lib")).unwrap();
+        let exe = root.join("worktree/rust/target/release/nvb-camera-worker");
+        let dirs = legacy_python_ort_dirs(&exe, &root.join("nodata"));
+        assert!(dirs.contains(&capi), "{dirs:?}");
+        assert_eq!(
+            cuda_library_dirs(&capi.join("libonnxruntime.so")),
+            vec![site.join("nvidia/cu13/lib")]
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

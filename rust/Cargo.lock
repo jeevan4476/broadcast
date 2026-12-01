@@ -1466,6 +1466,7 @@ version = "0.1.0"
 dependencies = [
  "clap 4.6.10",
  "image",
+ "libc",
  "nvb-core",
  "nvb-video",
  "serde_json",
@@ -1481,6 +1482,7 @@ dependencies = [
  "nvb-core",
  "nvb-video",
  "serde_json",
+ "ureq",
 ]
 
 [[package]]

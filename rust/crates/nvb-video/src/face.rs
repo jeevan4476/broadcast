@@ -1,7 +1,7 @@
 //! Face analysis: 478-point landmarks (face mesh + iris) with a skin-tone fallback.
 //!
 //! * [`OnnxFaceMesh`] runs a MediaPipe-style `face_landmarks_with_iris.onnx`
-//!   (192x192 crop -> 478 x (x, y, z) in crop pixels + a face-presence score) on an
+//!   (square crop, 192 or 256 px -> 478 x (x, y, z) in crop pixels + a presence score) on an
 //!   ROI that is tracked from the previous frame's landmarks. When tracking is lost
 //!   (or at start) the ROI is seeded by the cheap YCbCr skin box; the model's
 //!   presence score then rejects false positives (arms, wood, warm walls).
@@ -170,9 +170,9 @@ impl Roi {
         }
     }
 
-    /// Map crop-space point (0..LANDMARK_INPUT px) to normalised frame coords.
-    pub fn to_frame(&self, x: f32, y: f32, w: usize, h: usize) -> [f32; 2] {
-        let s = self.side / LANDMARK_INPUT as f32;
+    /// Map a crop-space point (0..`input` px) to normalised frame coords.
+    pub fn to_frame(&self, x: f32, y: f32, input: usize, w: usize, h: usize) -> [f32; 2] {
+        let s = self.side / input as f32;
         [
             (self.cx - self.side / 2.0 + x * s) / w as f32,
             (self.cy - self.side / 2.0 + y * s) / h as f32,
@@ -188,7 +188,11 @@ pub struct LandmarkOutput {
 
 /// Inference seam so the tracking logic is testable without a model.
 pub trait LandmarkRunner: Send {
-    /// `crop` is `LANDMARK_INPUT^2` RGB, f32 0..1, HWC.
+    /// Side of the square crop the model expects.
+    fn input_size(&self) -> usize {
+        LANDMARK_INPUT
+    }
+    /// `crop` is `input_size()^2` RGB, f32 0..1, HWC.
     fn run(&mut self, crop: &[f32]) -> Option<LandmarkOutput>;
     fn name(&self) -> &'static str;
 }
@@ -196,6 +200,7 @@ pub trait LandmarkRunner: Send {
 pub struct OrtLandmarkRunner {
     session: Session,
     nchw: bool,
+    input: usize,
     name: &'static str,
 }
 
@@ -229,17 +234,32 @@ impl OrtLandmarkRunner {
                     .map(|s| s.get(1).copied() == Some(3))
             })
             .unwrap_or(false);
+        let input = session
+            .inputs()
+            .first()
+            .and_then(|i| {
+                i.dtype()
+                    .tensor_shape()
+                    .and_then(|s| s.get(if nchw { 2 } else { 1 }).copied())
+            })
+            .and_then(|d| usize::try_from(d).ok())
+            .filter(|&d| d > 0)
+            .unwrap_or(LANDMARK_INPUT);
         Some(Self {
             session,
             nchw,
+            input,
             name,
         })
     }
 }
 
 impl LandmarkRunner for OrtLandmarkRunner {
+    fn input_size(&self) -> usize {
+        self.input
+    }
     fn run(&mut self, crop: &[f32]) -> Option<LandmarkOutput> {
-        let n = LANDMARK_INPUT;
+        let n = self.input;
         let t = if self.nchw {
             let mut v = vec![0f32; crop.len()];
             for i in 0..n * n {
@@ -258,8 +278,9 @@ impl LandmarkRunner for OrtLandmarkRunner {
             if let Ok((_, d)) = outs[i].try_extract_tensor::<f32>() {
                 if d.len() == NUM_LANDMARKS * 3 {
                     xyz = Some(d.to_vec());
-                } else if d.len() == 1 {
-                    score = Some(d[0]);
+                } else if d.len() == 1 && score.is_none() {
+                    // The first scalar is face presence; later ones are other flags.
+                    score = Some(presence_probability(d[0], n));
                 }
             }
         }
@@ -270,6 +291,15 @@ impl LandmarkRunner for OrtLandmarkRunner {
     }
     fn name(&self) -> &'static str {
         self.name
+    }
+}
+
+/// MediaPipe's current 256 px model outputs a logit; the 192 px export a probability.
+fn presence_probability(raw: f32, input: usize) -> f32 {
+    if input == 256 {
+        1.0 / (1.0 + (-raw).exp())
+    } else {
+        raw
     }
 }
 
@@ -293,8 +323,7 @@ impl<R: LandmarkRunner> OnnxFaceMesh<R> {
         }
     }
 
-    fn crop(frame: &RgbFrame, roi: &Roi) -> Vec<f32> {
-        let n = LANDMARK_INPUT;
+    fn crop(frame: &RgbFrame, roi: &Roi, n: usize) -> Vec<f32> {
         let (w, h) = (frame.width, frame.height);
         let s = roi.side / n as f32;
         let mut out = vec![0f32; n * n * 3];
@@ -347,7 +376,8 @@ impl<R: LandmarkRunner> FaceAnalyzer for OnnxFaceMesh<R> {
                 Roi::from_bbox(&seed.bbox, w, h, 1.6)
             }
         };
-        let crop = Self::crop(frame, &roi);
+        let input = self.runner.input_size();
+        let crop = Self::crop(frame, &roi, input);
         let out = match self.runner.run(&crop) {
             Some(o) if o.score >= MIN_TRACK_SCORE && o.xyz.len() == NUM_LANDMARKS * 3 => o,
             _ => {
@@ -360,7 +390,7 @@ impl<R: LandmarkRunner> FaceAnalyzer for OnnxFaceMesh<R> {
             .as_chunks::<3>()
             .0
             .iter()
-            .map(|p| roi.to_frame(p[0], p[1], w, h))
+            .map(|p| roi.to_frame(p[0], p[1], input, w, h))
             .collect();
         self.smooth(&mut pts);
         let (mut x0, mut y0, mut x1, mut y1) = (1.0f32, 1.0f32, 0.0f32, 0.0f32);
@@ -508,6 +538,13 @@ mod tests {
     }
 
     #[test]
+    fn presence_logit_is_squashed_only_for_the_256px_model() {
+        assert!((presence_probability(0.0, 256) - 0.5).abs() < 1e-6);
+        assert!(presence_probability(8.0, 256) > 0.99);
+        assert_eq!(presence_probability(0.2, 192), 0.2);
+    }
+
+    #[test]
     fn missing_model_falls_back_to_skin() {
         let dir = std::env::temp_dir().join(format!("nvb_face_none_{}", std::process::id()));
         let a = build_face_analyzer_in("auto", &dir);
@@ -539,7 +576,8 @@ mod tests {
             h: 0.3,
         };
         let r = Roi::from_bbox(&b, 640, 480, 1.0);
-        let p = r.to_frame(96.0, 96.0, 640, 480);
+        let p = r.to_frame(96.0, 96.0, LANDMARK_INPUT, 640, 480);
+        assert_eq!(r.to_frame(128.0, 128.0, 256, 640, 480), p);
         assert!((p[0] - 0.5).abs() < 1e-5 && (p[1] - 0.5).abs() < 1e-5);
     }
 

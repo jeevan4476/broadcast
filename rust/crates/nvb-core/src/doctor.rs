@@ -5,6 +5,34 @@
 use crate::devices::{build_devices_payload, probe_capabilities};
 use crate::APP_VERSION;
 use serde_json::{json, Value};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Ask the camera worker which backends really load (it is the only process that links
+/// ONNX Runtime). `None` if it is missing, fails or takes over 30 s.
+fn probe_camera_worker() -> Option<Value> {
+    let worker = std::env::current_exe()
+        .ok()?
+        .with_file_name("nvb-camera-worker");
+    let mut child = Command::new(worker)
+        .arg("probe")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while child.try_wait().ok()?.is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The report is a few hundred bytes, far below the pipe buffer.
+    serde_json::from_reader(child.stdout.take()?).ok()
+}
 
 pub fn run_doctor() -> Value {
     let caps = probe_capabilities();
@@ -104,12 +132,30 @@ pub fn run_doctor() -> Value {
         }));
     }
 
+    let probe = probe_camera_worker();
+    let (status, video) = match &probe {
+        Some(p) => {
+            let seg = p["segmentation"].as_str().unwrap_or("fast_portrait");
+            if seg != "rvm_cuda" && gpu["available"].as_bool().unwrap_or(false) {
+                next_steps.push(
+                    "GPU effects unavailable: run `nvb-cli download-models --runtime` (about 1.5 GB)"
+                        .to_string(),
+                );
+                ("warn", format!("{seg} (verified)"))
+            } else {
+                ("ok", format!("{seg} (verified)"))
+            }
+        }
+        None => (
+            "warn",
+            "not verified (camera worker unavailable)".to_string(),
+        ),
+    };
     checks.push(json!({
         "name": "neural_ai_runtime",
-        "status": "ok",
+        "status": status,
         "detail": format!(
-            "audio: deepfilternet3 (pure Rust, nnnoiseless fallback), segmentation: {}",
-            caps["recommended_segmentation_backend"].as_str().unwrap_or("fast_portrait")
+            "audio: deepfilternet3 (pure Rust, nnnoiseless fallback), segmentation: {video}"
         ),
     }));
 

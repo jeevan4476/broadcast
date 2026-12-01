@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+libc.workspace = true
 clap.workspace = true
 image.workspace = true
 nvb-core.workspace = true

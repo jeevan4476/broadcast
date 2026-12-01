@@ -1,0 +1,500 @@
+//! Camera lifecycle: resolves devices, supervises the isolated worker process, keeps the
+//! standby picture on the virtual camera and wakes the webcam when an app opens it.
+
+use std::env;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use nvb_core::api_contract::{CameraConsumer, CameraTelemetry};
+use nvb_core::camera_state::CameraState;
+use nvb_core::config::BroadcastConfig;
+use nvb_core::devices::{list_v4l2_sysfs_devices, resolve_camera_devices};
+use nvb_core::loopback_monitor::{list_loopback_consumers, process_tree};
+use nvb_core::worker_stats::{parse_stats, WorkerStats};
+
+use crate::PreviewTx;
+
+/// Consecutive monitor ticks an app must hold the camera before the webcam wakes
+/// (ignores the brief opens apps make while listing devices).
+const WAKE_TICKS: u32 = 2;
+/// Pause before retrying after a worker died on its own.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct WorkerLog {
+    stats: Option<WorkerStats>,
+    error: String,
+}
+
+struct Worker {
+    child: Child,
+    log: Arc<Mutex<WorkerLog>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl Worker {
+    fn kill(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // The exit closes the pipes, so the readers return promptly.
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+fn worker_binary() -> Option<PathBuf> {
+    env::var("NVB_CAMERA_WORKER")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env::current_exe()
+                .ok()
+                .map(|p| p.with_file_name("nvb-camera-worker"))
+                .filter(|p| p.is_file())
+        })
+}
+
+fn is_real_worker(bin: &Path) -> bool {
+    bin.file_name().and_then(|n| n.to_str()) == Some("nvb-camera-worker")
+}
+
+/// Start `bin args`, collecting errors/statistics from stderr and, when `preview` is
+/// given, JPEG preview frames from stdout.
+fn spawn_worker(bin: &Path, args: &[String], preview: Option<PreviewTx>) -> Result<Worker, String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .stdout(if preview.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("worker spawn failed: {e}"))?;
+    let log = Arc::new(Mutex::new(WorkerLog::default()));
+    let mut threads = Vec::new();
+    if let Some(err) = child.stderr.take() {
+        let log = Arc::clone(&log);
+        threads.push(std::thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                let Ok(mut l) = log.lock() else { break };
+                if let Some(stats) = parse_stats(&line) {
+                    l.stats = Some(stats);
+                } else if !line.trim().is_empty() {
+                    eprintln!("camera worker: {line}");
+                    if let Some(msg) = line.strip_prefix("error: ") {
+                        l.error = msg.to_string();
+                    }
+                }
+            }
+        }));
+    }
+    if let (Some(tx), Some(mut out)) = (preview, child.stdout.take()) {
+        threads.push(std::thread::spawn(move || {
+            while let Ok(Some(jpeg)) = nvb_core::preview::read_frame(&mut out) {
+                tx.send_replace(Some(Arc::new(jpeg)));
+            }
+            // Worker exited on its own: fall back to the standby slate.
+            tx.send_replace(None);
+        }));
+    }
+    Ok(Worker {
+        child,
+        log,
+        threads,
+    })
+}
+
+/// Settings that require a new worker process when they change.
+fn capture_signature(cfg: &BroadcastConfig) -> String {
+    let c = &cfg.camera;
+    format!(
+        "{}|{}|{}x{}@{}|{}|{}",
+        c.device,
+        c.output_device,
+        c.width,
+        c.height,
+        c.fps,
+        c.prefer_mjpg,
+        cfg.segmentation_backend
+    )
+}
+
+pub struct CameraController {
+    state: CameraState,
+    worker: Option<Worker>,
+    preview: PreviewTx,
+    config_path: PathBuf,
+    /// Keep the standby picture on the virtual camera whenever the webcam is off.
+    keep_standby: bool,
+    signature: String,
+    active_input: String,
+    active_output: String,
+    active_resolution: String,
+    last_error: String,
+    consumer_ticks: u32,
+    idle_since: Option<Instant>,
+    retry_at: Option<Instant>,
+}
+
+impl CameraController {
+    pub fn new(preview: PreviewTx, config_path: PathBuf) -> Self {
+        Self {
+            state: CameraState::Off,
+            worker: None,
+            preview,
+            config_path,
+            keep_standby: false,
+            signature: String::new(),
+            active_input: String::new(),
+            active_output: String::new(),
+            active_resolution: String::new(),
+            last_error: String::new(),
+            consumer_ticks: 0,
+            idle_since: None,
+            retry_at: None,
+        }
+    }
+
+    fn kill_worker(&mut self) {
+        if let Some(w) = self.worker.take() {
+            w.kill();
+        }
+        // Cleared after the reader joined so a late frame cannot repopulate the preview.
+        self.preview.send_replace(None);
+    }
+
+    /// Spawn the webcam worker for the current state.
+    fn spawn_capture(&mut self, cfg: &BroadcastConfig, preview_only: bool) -> Result<(), String> {
+        self.kill_worker();
+        self.signature = capture_signature(cfg);
+        self.active_resolution = format!(
+            "{}x{}@{}",
+            cfg.camera.width, cfg.camera.height, cfg.camera.fps
+        );
+        let Some(bin) = worker_binary() else {
+            return Err("nvb-camera-worker binary not found next to the daemon".to_string());
+        };
+        let real = is_real_worker(&bin);
+        let (w, h) = (cfg.camera.width.to_string(), cfg.camera.height.to_string());
+        let mut args: Vec<String> = Vec::new();
+        if preview_only {
+            self.active_input = cfg.camera.device.clone();
+            self.active_output.clear();
+            args.extend(
+                [
+                    "hold",
+                    "--backend",
+                    &cfg.segmentation_backend,
+                    "--width",
+                    &w,
+                    "--height",
+                    &h,
+                ]
+                .map(String::from),
+            );
+        } else {
+            let (input, output) = resolve_camera_devices(
+                &cfg.camera.device,
+                &cfg.camera.output_device,
+                &list_v4l2_sysfs_devices(),
+            )?;
+            args.extend(
+                [
+                    "stream",
+                    "--input",
+                    &input,
+                    "--output",
+                    &output,
+                    "--config",
+                    &self.config_path.to_string_lossy(),
+                    "--width",
+                    &w,
+                    "--height",
+                    &h,
+                    "--fps",
+                    &cfg.camera.fps.to_string(),
+                    "--backend",
+                    &cfg.segmentation_backend,
+                ]
+                .map(String::from),
+            );
+            if cfg.camera.prefer_mjpg {
+                args.push("--mjpeg".to_string());
+            }
+            self.active_input = input;
+            self.active_output = output;
+        }
+        if !real {
+            args.clear();
+        }
+        // Only stream mode writes framed JPEGs on stdout; `hold` prints text there.
+        let preview = (!preview_only && real).then(|| self.preview.clone());
+        self.worker = Some(spawn_worker(&bin, &args, preview)?);
+        Ok(())
+    }
+
+    /// Put the standby picture on the virtual camera (no webcam, no GPU).
+    fn enter_standby(&mut self, cfg: &BroadcastConfig) {
+        self.kill_worker();
+        self.state = CameraState::Standby;
+        self.consumer_ticks = 0;
+        self.idle_since = None;
+        let Some(bin) = worker_binary().filter(|b| is_real_worker(b)) else {
+            return;
+        };
+        let output = resolve_camera_devices(
+            // Standby never opens the webcam, so any non-auto input placeholder will do.
+            "-",
+            &cfg.camera.output_device,
+            &list_v4l2_sysfs_devices(),
+        )
+        .map(|(_, o)| o);
+        let result = output.and_then(|output| {
+            let args = [
+                "standby",
+                "--output",
+                &output,
+                "--width",
+                &cfg.camera.width.to_string(),
+                "--height",
+                &cfg.camera.height.to_string(),
+            ]
+            .map(String::from);
+            self.active_output = output.clone();
+            spawn_worker(&bin, &args, None)
+        });
+        match result {
+            Ok(w) => self.worker = Some(w),
+            Err(e) => {
+                self.last_error = format!("standby: {e}");
+                self.retry_at = Some(Instant::now() + RETRY_AFTER);
+            }
+        }
+    }
+
+    pub fn start_manual(&mut self, cfg: &BroadcastConfig, preview_only: bool) -> (bool, String) {
+        self.last_error.clear();
+        self.retry_at = None;
+        match self.spawn_capture(cfg, preview_only) {
+            Ok(()) => {
+                self.state = self.state.start_manual();
+                (true, "Started camera session".to_string())
+            }
+            Err(e) => {
+                self.fail(cfg, e.clone());
+                (false, e)
+            }
+        }
+    }
+
+    fn fail(&mut self, cfg: &BroadcastConfig, error: String) {
+        self.last_error = error;
+        self.retry_at = Some(Instant::now() + RETRY_AFTER);
+        if self.keep_standby {
+            self.enter_standby(cfg);
+        } else {
+            self.kill_worker();
+            self.state = CameraState::Off;
+        }
+    }
+
+    pub fn start_standby(&mut self, cfg: &BroadcastConfig) {
+        self.keep_standby = true;
+        if !self.state.is_capture_running() {
+            self.enter_standby(cfg);
+        }
+    }
+
+    pub fn stop(&mut self, cfg: &BroadcastConfig) {
+        self.last_error.clear();
+        if self.keep_standby {
+            self.enter_standby(cfg);
+        } else {
+            self.kill_worker();
+            self.state = CameraState::Off;
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.keep_standby = false;
+        self.kill_worker();
+        self.state = self.state.shutdown();
+    }
+
+    /// Restart the webcam worker if a setting it only reads at start-up changed.
+    pub fn apply_config(&mut self, cfg: &BroadcastConfig) {
+        if self.state.is_capture_running()
+            && !self.active_output.is_empty()
+            && self.signature != capture_signature(cfg)
+        {
+            self.last_error.clear();
+            if let Err(e) = self.spawn_capture(cfg, false) {
+                self.fail(cfg, e);
+            }
+        }
+    }
+
+    fn consumers(&self) -> Vec<CameraConsumer> {
+        if self.active_output.is_empty() || !Path::new(&self.active_output).exists() {
+            return Vec::new();
+        }
+        // Our own daemon, workers and ffmpeg children also hold the virtual camera open.
+        let ours = process_tree(std::process::id(), Path::new("/proc"));
+        list_loopback_consumers(&self.active_output, Some(&ours), Path::new("/proc"))
+            .into_iter()
+            .map(|c| CameraConsumer {
+                pid: c.pid,
+                comm: c.comm,
+            })
+            .collect()
+    }
+
+    /// Periodic supervision: notice dead workers and wake/release the webcam on demand.
+    pub fn tick(&mut self, cfg: &BroadcastConfig) {
+        let died = match self.worker.as_mut() {
+            Some(w) => w.child.try_wait().ok().flatten(),
+            None => None,
+        };
+        if let Some(status) = died {
+            let worker = self.worker.take().expect("worker checked above");
+            let log = Arc::clone(&worker.log);
+            worker.kill();
+            let mut error = log.lock().map(|l| l.error.clone()).unwrap_or_default();
+            if error.is_empty() {
+                error = format!("camera worker exited unexpectedly ({status})");
+            }
+            self.fail(cfg, error);
+            return;
+        }
+        if self.retry_at.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        if self.state.is_standby() && self.worker.is_none() && self.keep_standby {
+            self.retry_at = None;
+            self.enter_standby(cfg);
+            return;
+        }
+        if !self.keep_standby || self.state.is_manual_active() {
+            return;
+        }
+        if self.state.is_on_demand_active() && !cfg.camera.on_demand {
+            self.enter_standby(cfg);
+            return;
+        }
+        let count = self.consumers().len();
+        self.consumer_ticks = if count > 0 {
+            self.consumer_ticks.saturating_add(1)
+        } else {
+            0
+        };
+        if count > 0 {
+            self.idle_since = None;
+        } else {
+            self.idle_since.get_or_insert_with(Instant::now);
+        }
+        if self.state.is_standby() && self.consumer_ticks < WAKE_TICKS {
+            return;
+        }
+        let idle_limit = Duration::from_secs_f64(cfg.camera.idle_timeout_sec.clamp(0.0, 60.0));
+        let expired = self.idle_since.is_some_and(|t| t.elapsed() >= idle_limit);
+        let next = self
+            .state
+            .on_consumers_observed(count, expired, cfg.camera.on_demand);
+        match (self.state.is_capture_running(), next.is_capture_running()) {
+            (false, true) => {
+                self.last_error.clear();
+                match self.spawn_capture(cfg, false) {
+                    Ok(()) => self.state = next,
+                    Err(e) => self.fail(cfg, e),
+                }
+            }
+            (true, false) => self.enter_standby(cfg),
+            _ => self.state = next,
+        }
+    }
+
+    pub fn telemetry(&self, cfg: &BroadcastConfig) -> CameraTelemetry {
+        let running = self.state.is_capture_running();
+        let stats = self
+            .worker
+            .as_ref()
+            .and_then(|w| w.log.lock().ok().and_then(|l| l.stats.clone()))
+            .filter(|_| running);
+        let idle = if running { "loading" } else { "standby" };
+        let (fps, segmentation, face) = match stats {
+            Some(s) => (s.fps, s.segmentation, s.face),
+            None => (0.0, idle.to_string(), idle.to_string()),
+        };
+        CameraTelemetry {
+            running,
+            fps,
+            input: self.active_input.clone(),
+            output: self.active_output.clone(),
+            resolution: self.active_resolution.clone(),
+            segmentation_backend: segmentation,
+            face_backend: face,
+            last_error: self.last_error.clone(),
+            on_demand: cfg.camera.on_demand,
+            idle_timeout_sec: cfg.camera.idle_timeout_sec,
+            on_demand_active: self.state.is_on_demand_active(),
+            external_consumers: self.consumers(),
+            standby_active: self.state.is_standby(),
+        }
+    }
+}
+
+impl Drop for CameraController {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::watch;
+
+    /// A worker that exits at once must surface as a stopped camera with its error text.
+    #[test]
+    fn dead_worker_is_reported_not_shown_as_running() {
+        let mut cam = CameraController::new(watch::channel(None).0, PathBuf::from("/nonexistent"));
+        let w = spawn_worker(
+            Path::new("/bin/sh"),
+            &["-c".into(), "echo 'error: webcam gone' >&2; exit 1".into()],
+            None,
+        )
+        .unwrap();
+        cam.worker = Some(w);
+        cam.state = CameraState::ManualActive;
+        let cfg = BroadcastConfig::default();
+        for _ in 0..200 {
+            cam.tick(&cfg);
+            if cam.worker.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let t = cam.telemetry(&cfg);
+        assert!(!t.running);
+        assert_eq!(t.last_error, "webcam gone");
+    }
+
+    #[test]
+    fn restart_signature_tracks_capture_settings_only() {
+        let mut cfg = BroadcastConfig::default();
+        let a = capture_signature(&cfg);
+        cfg.camera.mirror = true;
+        assert_eq!(a, capture_signature(&cfg), "effects reload live");
+        cfg.camera.width = 640;
+        assert_ne!(a, capture_signature(&cfg));
+    }
+}

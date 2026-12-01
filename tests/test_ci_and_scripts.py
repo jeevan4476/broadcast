@@ -153,7 +153,58 @@ class TestShellScripts(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("--fedora", proc.stdout)
         self.assertIn("--load-cam", proc.stdout)
-        self.assertIn("--venv", proc.stdout)
+        self.assertIn("--models", proc.stdout)
+        self.assertNotIn("--venv", proc.stdout)
+
+    def _launcher_copy(self, with_cli: bool, with_legacy: bool) -> Path:
+        import shutil
+        import tempfile
+
+        d = Path(tempfile.mkdtemp(prefix="nvb-launcher-"))
+        self.addCleanup(shutil.rmtree, d, True)
+        shutil.copy(REPO_ROOT / "nv-broadcast", d / "nv-broadcast")
+        (d / "nv-broadcast").chmod(0o755)
+        if with_cli:
+            cli = d / "rust/target/release/nvb-cli"
+            cli.parent.mkdir(parents=True)
+            cli.write_text('#!/usr/bin/env bash\necho "rust-cli $*"\n')
+            cli.chmod(0o755)
+        if with_legacy:
+            (d / "nv_broadcast").mkdir()
+        return d
+
+    def _run_launcher(self, d: Path, *args: str, env_extra: dict | None = None):
+        env = {"PATH": os.environ["PATH"], "HOME": str(d)}
+        env.update(env_extra or {})
+        return subprocess.run(
+            [str(d / "nv-broadcast"), *args], capture_output=True, text=True, check=False, env=env
+        )
+
+    def test_launcher_hot_path_has_no_python(self) -> None:
+        text = (REPO_ROOT / "nv-broadcast").read_text()
+        hot = text.split("# --- hot path")[1]
+        # Only the explicit NVB_ENGINE=python opt-in may mention it.
+        hot_lines = [ln for ln in hot.splitlines() if "python" in ln.lower()]
+        self.assertEqual(hot_lines, ['if [[ "${NVB_ENGINE:-rust}" == "python" ]]; then'])
+
+    def test_launcher_execs_rust_cli_for_every_subcommand(self) -> None:
+        d = self._launcher_copy(with_cli=True, with_legacy=True)
+        for sub in ("gui", "stop", "v4l2", "test-mic", "install-filter", "install-deps"):
+            proc = self._run_launcher(d, sub, "--x")
+            self.assertEqual(proc.stdout.strip(), f"rust-cli {sub} --x", proc.stderr)
+
+    def test_launcher_without_binaries_prints_build_hint(self) -> None:
+        d = self._launcher_copy(with_cli=False, with_legacy=False)
+        proc = self._run_launcher(d, "doctor")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("cargo build --release", proc.stderr)
+
+    def test_legacy_engine_warns_and_is_refused_when_python_tree_is_gone(self) -> None:
+        d = self._launcher_copy(with_cli=True, with_legacy=False)
+        proc = self._run_launcher(d, "doctor", env_extra={"NVB_ENGINE": "python"})
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("deprecated", proc.stderr)
+        self.assertIn("no longer shipped", proc.stderr)
 
 
 if __name__ == "__main__":

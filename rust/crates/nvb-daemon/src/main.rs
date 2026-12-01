@@ -13,7 +13,6 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -25,17 +24,14 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use nvb_audio::{AudioEngine, FileProcessor, PipeWireVirtualManager};
 use nvb_core::api_contract::{
-    AppInfo, AudioStreamTelemetry, CameraConsumer, CameraTelemetry, DevicesPayload, ErrorResponse,
-    FullStatePayload, HealthResponse, PostEffectResponse, TelemetrySnapshot, AUTH_HEADER,
-    AUTH_QUERY_PARAM,
+    AppInfo, AudioStreamTelemetry, DevicesPayload, ErrorResponse, FullStatePayload, HealthResponse,
+    PostEffectResponse, TelemetrySnapshot, AUTH_HEADER, AUTH_QUERY_PARAM,
 };
-use nvb_core::camera_state::CameraState;
 use nvb_core::config::{clamp_float, BroadcastConfig, INCOMPATIBLE_GROUPS};
 use nvb_core::devices::{
     build_devices_payload, probe_capabilities, query_gpu_live, set_bluetooth_headset_mode,
 };
 use nvb_core::doctor::run_doctor;
-use nvb_core::loopback_monitor::list_loopback_consumers;
 use nvb_core::models::get_models_status_in;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -44,7 +40,10 @@ use tokio::sync::watch;
 use tokio_stream::wrappers::IntervalStream;
 use tokio_stream::StreamExt;
 
+mod camera;
 mod routes;
+
+use camera::CameraController;
 
 /// Latest preview JPEG published by the camera worker (`None` while the camera is off).
 type PreviewTx = watch::Sender<Option<Arc<Vec<u8>>>>;
@@ -96,219 +95,6 @@ fn daemon_state_path() -> PathBuf {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("daemon.json")
-}
-
-/// Manages camera lifecycle state and optional isolated short-lived worker child process.
-struct CameraController {
-    state: CameraState,
-    worker: Option<Child>,
-    preview: PreviewTx,
-    preview_reader: Option<std::thread::JoinHandle<()>>,
-    active_input: String,
-    active_output: String,
-    active_resolution: String,
-    segmentation_backend: String,
-    face_backend: String,
-    last_error: String,
-}
-
-impl Default for CameraController {
-    fn default() -> Self {
-        Self {
-            state: CameraState::Off,
-            worker: None,
-            preview: watch::channel(None).0,
-            preview_reader: None,
-            active_input: String::new(),
-            active_output: String::new(),
-            active_resolution: String::new(),
-            segmentation_backend: "standby".to_string(),
-            face_backend: "standby".to_string(),
-            last_error: String::new(),
-        }
-    }
-}
-
-impl CameraController {
-    fn with_preview(preview: PreviewTx) -> Self {
-        let mut c = Self::default();
-        c.preview = preview;
-        c
-    }
-
-    fn start_manual(&mut self, cfg: &BroadcastConfig, preview_only: bool) -> (bool, String) {
-        self.stop(false);
-        self.state = self.state.start_manual();
-        self.active_input = cfg.camera.device.clone();
-        self.active_output = if preview_only {
-            String::new()
-        } else {
-            cfg.camera.output_device.clone()
-        };
-        self.active_resolution = format!(
-            "{}x{}@{}",
-            cfg.camera.width, cfg.camera.height, cfg.camera.fps
-        );
-        self.segmentation_backend = cfg.segmentation_backend.clone();
-        self.face_backend = expected_face_backend();
-        self.last_error.clear();
-
-        // Spawn isolated camera worker (`NVB_CAMERA_WORKER` override or sibling `nvb-camera-worker`)
-        let worker_bin: Option<PathBuf> = env::var("NVB_CAMERA_WORKER")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                env::current_exe()
-                    .ok()
-                    .map(|p| p.with_file_name("nvb-camera-worker"))
-                    .filter(|p| p.is_file())
-            });
-
-        if let Some(bin) = worker_bin {
-            let mut cmd = Command::new(&bin);
-            if bin
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n == "nvb-camera-worker")
-            {
-                if preview_only {
-                    cmd.args([
-                        "hold",
-                        "--backend",
-                        &cfg.segmentation_backend,
-                        "--width",
-                        &cfg.camera.width.to_string(),
-                        "--height",
-                        &cfg.camera.height.to_string(),
-                    ]);
-                } else {
-                    cmd.args([
-                        "stream",
-                        "--input",
-                        &cfg.camera.device,
-                        "--output",
-                        &cfg.camera.output_device,
-                        "--width",
-                        &cfg.camera.width.to_string(),
-                        "--height",
-                        &cfg.camera.height.to_string(),
-                        "--fps",
-                        &cfg.camera.fps.to_string(),
-                        "--backend",
-                        &cfg.segmentation_backend,
-                    ]);
-                }
-            }
-            // Stream mode writes framed preview JPEGs on stdout; other modes print text there.
-            let framed_preview = !preview_only
-                && bin.file_name().and_then(|n| n.to_str()) == Some("nvb-camera-worker");
-            cmd.stdin(Stdio::null()).stderr(Stdio::null());
-            cmd.stdout(if framed_preview {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            });
-            match cmd.spawn() {
-                Ok(mut child) => {
-                    if framed_preview {
-                        if let Some(mut out) = child.stdout.take() {
-                            let tx = self.preview.clone();
-                            self.preview_reader = Some(std::thread::spawn(move || {
-                                while let Ok(Some(jpeg)) = nvb_core::preview::read_frame(&mut out) {
-                                    tx.send_replace(Some(Arc::new(jpeg)));
-                                }
-                                // Worker exited on its own: fall back to the standby slate.
-                                tx.send_replace(None);
-                            }));
-                        }
-                    }
-                    self.worker = Some(child);
-                }
-                Err(e) => self.last_error = format!("worker spawn failed: {e}"),
-            }
-        }
-        (true, "Started camera session".to_string())
-    }
-
-    fn start_standby(&mut self, cfg: &BroadcastConfig) {
-        if !self.state.is_capture_running() {
-            self.state = self.state.enable_on_demand();
-            self.active_output = cfg.camera.output_device.clone();
-            self.segmentation_backend = "standby".to_string();
-            self.face_backend = "standby".to_string();
-        }
-    }
-
-    fn stop(&mut self, shutdown: bool) {
-        if let Some(mut child) = self.worker.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        // Worker exit closes the pipe, so the reader returns promptly; join before clearing
-        // so a late frame cannot repopulate the preview after stop.
-        if let Some(h) = self.preview_reader.take() {
-            let _ = h.join();
-        }
-        self.preview.send_replace(None);
-        self.state = if shutdown {
-            self.state.shutdown()
-        } else {
-            self.state.stop_manual(true)
-        };
-        self.segmentation_backend = "standby".to_string();
-        self.face_backend = "standby".to_string();
-    }
-
-    fn telemetry(&self, cfg: &BroadcastConfig) -> CameraTelemetry {
-        let consumers: Vec<CameraConsumer> = if !self.active_output.is_empty()
-            && self.active_output != "auto"
-            && Path::new(&self.active_output).exists()
-        {
-            list_loopback_consumers(&self.active_output, None, Path::new("/proc"))
-                .into_iter()
-                .map(|c| CameraConsumer {
-                    pid: c.pid,
-                    comm: c.comm,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        CameraTelemetry {
-            running: self.state.is_capture_running(),
-            fps: 0.0,
-            input: self.active_input.clone(),
-            output: self.active_output.clone(),
-            resolution: self.active_resolution.clone(),
-            segmentation_backend: self.segmentation_backend.clone(),
-            face_backend: self.face_backend.clone(),
-            last_error: self.last_error.clone(),
-            on_demand: cfg.camera.on_demand,
-            idle_timeout_sec: cfg.camera.idle_timeout_sec,
-            on_demand_active: self.state.is_on_demand_active(),
-            external_consumers: consumers,
-            standby_active: self.state.is_standby(),
-        }
-    }
-}
-
-impl Drop for CameraController {
-    fn drop(&mut self) {
-        self.stop(true);
-    }
-}
-
-/// Face backend the camera worker will pick: the ONNX face mesh when its model is
-/// installed (the worker falls back to the skin tracker if ONNX Runtime is missing).
-fn expected_face_backend() -> String {
-    let model = nvb_video::face::landmark_model_path(&nvb_core::models::models_dir());
-    if model.is_file() {
-        "onnx_face_mesh".to_string()
-    } else {
-        "ycbcr_skin_tracker".to_string()
-    }
 }
 
 struct CachedSystemState {
@@ -404,6 +190,7 @@ impl AppState {
             .map(|g| g.iter().map(|s| (*s).to_string()).collect())
             .collect();
 
+        let camera_controller = CameraController::new(preview.clone(), config_path.clone());
         Arc::new(Self {
             config: config_arc,
             config_path,
@@ -411,7 +198,7 @@ impl AppState {
             catalog: load_effect_catalog(),
             incompatible_groups,
             audio,
-            camera: Mutex::new(CameraController::with_preview(preview.clone())),
+            camera: Mutex::new(camera_controller),
             preview,
             snapshot_dir,
             pw_conf_dir: nvb_core::pw_filter::pipewire_user_conf_dir(),
@@ -531,7 +318,7 @@ impl AppState {
             .camera
             .lock()
             .map(|cam| cam.telemetry(&cfg))
-            .unwrap_or_else(|_| CameraController::default().telemetry(&cfg));
+            .unwrap_or_else(|e| e.into_inner().telemetry(&cfg));
 
         let active_backend = self.audio.active_backend().to_string();
         let mic_running = self.audio.mic_running();
@@ -959,7 +746,13 @@ async fn post_audio_play(
     }
     let path = body.get("path").and_then(Value::as_str).unwrap_or("");
     let sink = body.get("target_sink").and_then(Value::as_str);
-    let (ok, msg) = st.audio.play_wav(path, sink);
+    let (path, sink) = (path.to_string(), sink.map(str::to_string));
+    let worker = Arc::clone(&st);
+    // Decoding with ffmpeg blocks, so keep it off the async threads.
+    let (ok, msg) =
+        tokio::task::spawn_blocking(move || worker.audio.play_wav(&path, sink.as_deref()))
+            .await
+            .unwrap_or((false, "playback task failed".to_string()));
     Json(json!({"ok": ok, "message": msg})).into_response()
 }
 
@@ -1054,8 +847,9 @@ async fn post_camera_stop(
     if !st.check_auth(&headers, &q) {
         return unauthorized();
     }
+    let cfg = st.config.read().map(|c| c.clone()).unwrap_or_default();
     if let Ok(mut cam) = st.camera.lock() {
-        cam.stop(false);
+        cam.stop(&cfg);
     }
     Json(json!({"ok": true, "message": "Stopped camera", "telemetry": st.telemetry()}))
         .into_response()
@@ -1108,6 +902,9 @@ async fn post_camera_config(
         let _ = cfg.save_to_path(&st.config_path);
         cfg.clone()
     };
+    if let Ok(mut cam) = st.camera.lock() {
+        cam.apply_config(&cfg_clone);
+    }
     Json(json!({"ok": true, "config": cfg_clone})).into_response()
 }
 
@@ -1175,6 +972,7 @@ struct DaemonArgs {
     config: Option<PathBuf>,
     token: Option<String>,
     autostart: bool,
+    camera_standby: bool,
     daemon_file: bool,
 }
 
@@ -1186,6 +984,7 @@ fn parse_args() -> DaemonArgs {
         config: None,
         token: None,
         autostart: false,
+        camera_standby: false,
         daemon_file: false,
     };
     let mut i = 0;
@@ -1206,6 +1005,11 @@ fn parse_args() -> DaemonArgs {
             "--token" if i + 1 < args.len() => {
                 out.token = Some(args[i + 1].clone());
                 i += 2;
+            }
+            // Camera standby / on-demand wake without touching the audio devices.
+            "--camera-standby" => {
+                out.camera_standby = true;
+                i += 1;
             }
             "--autostart" => {
                 out.autostart = true;
@@ -1312,11 +1116,28 @@ fn main() {
                     }
                 });
             }
+        }
+
+        if args.autostart || args.camera_standby {
             let cfg = state.config.read().map(|c| c.clone()).unwrap_or_default();
             if let Ok(mut cam) = state.camera.lock() {
                 cam.start_standby(&cfg);
             }
         }
+
+        // Supervise the camera worker and wake the webcam when an app opens the virtual camera.
+        let monitor_state = Arc::clone(&state);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let cfg = monitor_state
+                .config
+                .read()
+                .map(|c| c.clone())
+                .unwrap_or_default();
+            if let Ok(mut cam) = monitor_state.camera.lock() {
+                cam.tick(&cfg);
+            }
+        });
 
         let bind_addr: SocketAddr = format!("{}:{}", args.host, args.port)
             .parse()
@@ -1365,7 +1186,7 @@ fn main() {
         state.files.cancel();
         state.audio.shutdown();
         if let Ok(mut cam) = state.camera.lock() {
-            cam.stop(true);
+            cam.shutdown();
         }
         state.save_config();
         if let Some(sf) = state_file {

@@ -72,6 +72,12 @@ fn fetch_to_part(
     progress: &dyn Fn(u64, Option<u64>),
     timeout: Duration,
 ) -> Result<(), String> {
+    if spec.expected_sha256.is_none() {
+        return Err(format!(
+            "refusing to download {} without a pinned SHA-256",
+            spec.key
+        ));
+    }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(timeout)
         .timeout_read(timeout)
@@ -110,6 +116,48 @@ fn fetch_to_part(
         }
     }
     Ok(())
+}
+
+/// Large wheels can stall briefly; this is a per-read timeout, not a total one.
+const RUNTIME_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Download and verify one runtime wheel, then extract only its shared libraries:
+/// ONNX Runtime into `<ort_dir>/lib`, CUDA/cuDNN into `<ort_dir>/cuda`.
+pub fn install_runtime_wheel(
+    spec: &ModelSpec,
+    url: &str,
+    ort_dir: &Path,
+    progress: &dyn Fn(u64, Option<u64>),
+) -> Result<(), String> {
+    let marker = ort_dir.join(format!(".installed-{}", spec.key));
+    if fs::read_to_string(&marker).is_ok_and(|v| Some(v.trim()) == spec.expected_sha256) {
+        return Ok(());
+    }
+    let wheel = download_from_url(spec, url, ort_dir, progress, RUNTIME_TIMEOUT)?;
+    let (pattern, sub) = if spec.key == "onnxruntime_gpu" {
+        ("onnxruntime/capi/*.so*", "lib")
+    } else {
+        ("nvidia/*/lib/*.so*", "cuda")
+    };
+    let dest = ort_dir.join(sub);
+    fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    // -j drops the archive's directory structure; -o overwrites older copies.
+    let status = std::process::Command::new("unzip")
+        .args(["-q", "-o", "-j"])
+        .arg(&wheel)
+        .arg(pattern)
+        .arg("-d")
+        .arg(&dest)
+        .status()
+        .map_err(|e| format!("unzip unavailable: {e}"));
+    let _ = fs::remove_file(&wheel);
+    if !status?.success() {
+        return Err(format!(
+            "could not extract libraries from {}",
+            spec.filename
+        ));
+    }
+    fs::write(&marker, spec.expected_sha256.unwrap_or_default()).map_err(|e| e.to_string())
 }
 
 /// Python `download_model` semantics: `(ok, message)`.
@@ -278,5 +326,57 @@ mod tests {
             (false, "Unknown model key: nope".to_string())
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn runtime_wheel_extracts_only_libraries_and_checks_hash() {
+        let src = tempdir("rt_src");
+        fs::create_dir_all(src.join("onnxruntime/capi")).unwrap();
+        fs::write(src.join("onnxruntime/capi/libonnxruntime.so.1"), b"elf").unwrap();
+        fs::write(src.join("onnxruntime/capi/helper.py"), b"py").unwrap();
+        let ok = std::process::Command::new("zip")
+            .current_dir(&src)
+            .args(["-q", "-r", "w.whl", "onnxruntime"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let data = fs::read(src.join("w.whl")).unwrap();
+        let base = &crate::runtime_wheels::RUNTIME_WHEELS[0];
+
+        let bad = ModelSpec {
+            filename: "w.whl",
+            expected_sha256: Some(sha(b"something else")),
+            ..*base
+        };
+        let dir = tempdir("rt_bad");
+        let url = serve(data.clone(), 1);
+        assert!(install_runtime_wheel(&bad, &url, &dir, &|_, _| {}).is_err());
+        assert!(!dir.join("lib").exists());
+
+        let good = ModelSpec {
+            filename: "w.whl",
+            expected_sha256: Some(sha(&data)),
+            ..*base
+        };
+        let url = serve(data, 1);
+        install_runtime_wheel(&good, &url, &dir, &|_, _| {}).unwrap();
+        assert_eq!(
+            fs::read(dir.join("lib/libonnxruntime.so.1")).unwrap(),
+            b"elf"
+        );
+        assert!(!dir.join("lib/helper.py").exists());
+        // Second run is a no-op (no server needed).
+        install_runtime_wheel(&good, "http://127.0.0.1:1/x", &dir, &|_, _| {}).unwrap();
+        for d in [dir, src] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn every_runtime_wheel_is_pinned() {
+        for w in crate::runtime_wheels::RUNTIME_WHEELS {
+            assert_eq!(w.expected_sha256.map(str::len), Some(64), "{}", w.key);
+        }
     }
 }

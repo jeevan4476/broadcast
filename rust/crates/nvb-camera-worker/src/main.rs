@@ -6,8 +6,9 @@
 
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::process::{parent_id, CommandExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
@@ -44,6 +45,23 @@ enum WorkerCmd {
         height: usize,
         #[arg(long, default_value_t = 30)]
         fps: u32,
+        #[arg(long, default_value = "auto")]
+        backend: String,
+        /// Ask the webcam for MJPEG first (falls back to its default format)
+        #[arg(long)]
+        mjpeg: bool,
+    },
+    /// Write the "camera is off" slate to the virtual camera (no webcam, no GPU)
+    Standby {
+        #[arg(long)]
+        output: String,
+        #[arg(long, default_value_t = 1280)]
+        width: usize,
+        #[arg(long, default_value_t = 720)]
+        height: usize,
+    },
+    /// Print the segmentation and face backends that actually load on this machine
+    Probe {
         #[arg(long, default_value = "auto")]
         backend: String,
     },
@@ -272,6 +290,15 @@ fn run_bench(in_dir: &Path, out_dir: &Path, backend: &str) -> Result<Value, Stri
     }))
 }
 
+fn run_probe(backend: &str) -> Value {
+    let pipe = VideoEffectsPipeline::new(backend);
+    json!({
+        "segmentation": pipe.segmenter.backend_name,
+        "face": pipe.analyzer.backend_name(),
+        "onnxruntime": nvb_video::find_onnxruntime_dylib().map(|p| p.to_string_lossy().into_owned()),
+    })
+}
+
 fn run_hold(backend: &str, width: usize, height: usize, frames: usize) -> Result<(), String> {
     let mut pipe = VideoEffectsPipeline::new(backend);
     let cfg = CameraEffectsConfig::from_json_value(&json!({
@@ -292,6 +319,117 @@ fn run_hold(backend: &str, width: usize, height: usize, frames: usize) -> Result
     }
 }
 
+/// Last lines of a child's stderr, collected on a background thread.
+fn tail_stderr(child: &mut Child) -> std::thread::JoinHandle<String> {
+    let err = child.stderr.take();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(mut e) = err {
+            let _ = e.read_to_string(&mut text);
+        }
+        let lines: Vec<&str> = text.lines().rev().take(3).collect();
+        lines.into_iter().rev().collect::<Vec<_>>().join("; ")
+    })
+}
+
+/// Make the kernel kill `cmd`'s child when this worker dies, so the webcam is always released.
+fn die_with_parent(cmd: &mut Command) {
+    // SAFETY: prctl is async-signal-safe and touches no memory.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
+}
+
+fn spawn_capture(
+    input: &str,
+    width: usize,
+    height: usize,
+    fps: u32,
+    mjpeg: bool,
+) -> Result<Child, String> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "error", "-f", "v4l2"]);
+    if mjpeg {
+        cmd.args(["-input_format", "mjpeg"]);
+    }
+    cmd.args(["-video_size", &format!("{width}x{height}")])
+        .args(["-framerate", &fps.to_string(), "-i", input])
+        .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    die_with_parent(&mut cmd);
+    cmd.spawn()
+        .map_err(|e| format!("failed launching ffmpeg capture: {e}"))
+}
+
+fn spawn_loopback_writer(
+    output: &str,
+    width: usize,
+    height: usize,
+    fps: u32,
+) -> Result<Child, String> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "error"])
+        .args(["-f", "rawvideo", "-pix_fmt", "yuyv422"])
+        .args(["-video_size", &format!("{width}x{height}")])
+        .args(["-framerate", &fps.to_string(), "-i", "-"])
+        .args(["-f", "v4l2", "-pix_fmt", "yuyv422", output])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    die_with_parent(&mut cmd);
+    cmd.spawn()
+        .map_err(|e| format!("failed launching ffmpeg v4l2loopback writer: {e}"))
+}
+
+fn finish_child(mut child: Child, errors: std::thread::JoinHandle<String>) -> String {
+    let _ = child.kill();
+    let _ = child.wait();
+    errors.join().unwrap_or_default()
+}
+
+/// Dark slate with a centred green frame and a camera-off bar (no font dependency).
+fn standby_slate(width: usize, height: usize) -> RgbFrame {
+    let mut f = RgbFrame::new(width, height);
+    let (cx, cy) = (width / 2, height / 2);
+    let (hw, hh) = (width / 6, height / 14);
+    for y in 0..height {
+        for x in 0..width {
+            let (dx, dy) = (x.abs_diff(cx), y.abs_diff(cy));
+            let border = dx <= hw && dy <= hh && (dx + 3 > hw || dy + 3 > hh);
+            let bar = dx <= hw / 2 && dy <= 2;
+            let rgb = if border || bar {
+                [118, 185, 0]
+            } else {
+                [22, 24, 27]
+            };
+            let i = (y * width + x) * 3;
+            f.data[i..i + 3].copy_from_slice(&rgb);
+        }
+    }
+    f
+}
+
+fn run_standby(output: &str, width: usize, height: usize) -> Result<(), String> {
+    const FPS: u32 = 5;
+    let yuyv = standby_slate(width, height).to_yuyv();
+    let mut writer = spawn_loopback_writer(output, width, height, FPS)?;
+    let errors = tail_stderr(&mut writer);
+    if let Some(mut stdin) = writer.stdin.take() {
+        let daemon = parent_id();
+        while parent_id() == daemon && stdin.write_all(&yuyv).is_ok() {
+            std::thread::sleep(Duration::from_millis(u64::from(1000 / FPS)));
+        }
+    }
+    let err = finish_child(writer, errors);
+    Err(format!("virtual camera writer for {output} stopped: {err}"))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_stream(
     input: &str,
     output: &str,
@@ -300,94 +438,91 @@ fn run_stream(
     height: usize,
     fps: u32,
     backend: &str,
+    mjpeg: bool,
 ) -> Result<(), String> {
     let mut pipe = VideoEffectsPipeline::new(backend);
-    let mut cap = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "v4l2",
-            "-video_size",
-            &format!("{width}x{height}"),
-            "-framerate",
-            &fps.to_string(),
-            "-i",
-            input,
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("failed launching ffmpeg capture: {e}"))?;
+    let frame_bytes = width * height * 3;
+    let mut raw_buf = vec![0u8; frame_bytes];
 
-    let mut out_proc = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "yuyv422",
-            "-video_size",
-            &format!("{width}x{height}"),
-            "-framerate",
-            &fps.to_string(),
-            "-i",
-            "-",
-            "-f",
-            "v4l2",
-            "-pix_fmt",
-            "yuyv422",
-            output,
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("failed launching ffmpeg v4l2loopback writer: {e}"))?;
+    // Open the webcam first and require one frame; retry without MJPEG if refused.
+    let mut formats = vec![false];
+    if mjpeg {
+        formats.insert(0, true);
+    }
+    let mut opened = None;
+    let mut capture_error = String::new();
+    for use_mjpeg in formats {
+        let mut cap = spawn_capture(input, width, height, fps, use_mjpeg)?;
+        let errors = tail_stderr(&mut cap);
+        let mut stdout = cap.stdout.take().ok_or("capture has no stdout")?;
+        if stdout.read_exact(&mut raw_buf).is_ok() {
+            opened = Some((cap, errors, stdout));
+            break;
+        }
+        capture_error = finish_child(cap, errors);
+    }
+    let Some((cap, cap_errors, mut stdout)) = opened else {
+        return Err(format!("could not read from {input}: {capture_error}"));
+    };
+
+    let mut writer = spawn_loopback_writer(output, width, height, fps)?;
+    let writer_errors = tail_stderr(&mut writer);
+    let mut stdin = writer.stdin.take().ok_or("writer has no stdin")?;
 
     // Preview frames go to stdout (unused otherwise in stream mode); daemon reads them.
     let mut preview = preview::PreviewSender::spawn(std::io::stdout(), width, height);
-    let frame_bytes = width * height * 3;
-    let mut raw_buf = vec![0u8; frame_bytes];
-    let mut last_cfg_poll = Instant::now() - Duration::from_secs(5);
+    let mut last_cfg_poll: Option<Instant> = None;
     let mut cam_cfg = CameraEffectsConfig::default();
-
-    if let (Some(mut stdout), Some(mut stdin)) = (cap.stdout.take(), out_proc.stdin.take()) {
-        while stdout.read_exact(&mut raw_buf).is_ok() {
-            if let Some(cp) = config_path {
-                if last_cfg_poll.elapsed() >= Duration::from_millis(500) {
-                    last_cfg_poll = Instant::now();
-                    let bc = BroadcastConfig::load_from_path(cp);
-                    if let Ok(val) = serde_json::to_value(&bc.camera) {
-                        cam_cfg = CameraEffectsConfig::from_json_value(&val);
-                    }
-                }
-            }
-            if let Some(frame) = RgbFrame::from_rgb_vec(width, height, raw_buf.clone()) {
-                let processed = pipe.process_frame(&frame, &cam_cfg);
-                preview.offer(&processed.data);
-                let yuyv = processed.to_yuyv();
-                if stdin.write_all(&yuyv).is_err() {
-                    break;
+    let mut window = Instant::now();
+    let mut frames = 0u32;
+    let daemon = parent_id();
+    let writer_failed = loop {
+        if parent_id() != daemon {
+            break true;
+        }
+        if let Some(cp) = config_path {
+            if last_cfg_poll.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+                last_cfg_poll = Some(Instant::now());
+                let bc = BroadcastConfig::load_from_path(cp);
+                if let Ok(val) = serde_json::to_value(&bc.camera) {
+                    cam_cfg = CameraEffectsConfig::from_json_value(&val);
                 }
             }
         }
-    }
+        if let Some(frame) = RgbFrame::from_rgb_vec(width, height, raw_buf.clone()) {
+            let processed = pipe.process_frame(&frame, &cam_cfg);
+            preview.offer(&processed.data);
+            if stdin.write_all(&processed.to_yuyv()).is_err() {
+                break true;
+            }
+            frames += 1;
+        }
+        if window.elapsed() >= Duration::from_secs(1) {
+            // Parsed by the daemon for live telemetry.
+            eprintln!(
+                "{}",
+                nvb_core::worker_stats::format_stats(
+                    f64::from(frames) / window.elapsed().as_secs_f64(),
+                    pipe.segmenter.backend_name,
+                    pipe.analyzer.backend_name(),
+                )
+            );
+            window = Instant::now();
+            frames = 0;
+        }
+        if stdout.read_exact(&mut raw_buf).is_err() {
+            break false;
+        }
+    };
 
-    let _ = cap.kill();
-    let _ = cap.wait();
-    let _ = out_proc.kill();
-    let _ = out_proc.wait();
-    Ok(())
+    drop(stdin);
+    let cap_error = finish_child(cap, cap_errors);
+    let write_error = finish_child(writer, writer_errors);
+    Err(if writer_failed {
+        format!("virtual camera {output} stopped accepting frames: {write_error}")
+    } else {
+        format!("webcam {input} stopped delivering frames: {cap_error}")
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -689,6 +824,7 @@ fn main() -> ExitCode {
             height,
             fps,
             backend,
+            mjpeg,
         } => run_stream(
             &input,
             &output,
@@ -697,8 +833,15 @@ fn main() -> ExitCode {
             height,
             fps,
             &backend,
+            mjpeg,
         )
         .map(|()| None),
+        WorkerCmd::Standby {
+            output,
+            width,
+            height,
+        } => run_standby(&output, width, height).map(|()| None),
+        WorkerCmd::Probe { backend } => Ok(Some(run_probe(&backend))),
         WorkerCmd::Hold {
             backend,
             width,

@@ -344,6 +344,35 @@ pub fn list_v4l2_sysfs_devices() -> Vec<CameraDeviceSummary> {
     devs
 }
 
+/// Turn the configured camera devices (possibly `"auto"` or empty) into real `/dev/video*` paths.
+pub fn resolve_camera_devices(
+    input: &str,
+    output: &str,
+    cams: &[CameraDeviceSummary],
+) -> Result<(String, String), String> {
+    let is_auto = |s: &str| s.trim().is_empty() || s.trim() == "auto";
+    let output = if is_auto(output) {
+        cams.iter()
+            .find(|c| c.is_loopback)
+            .map(|c| c.path.clone())
+            .ok_or("No v4l2loopback virtual camera found (load the v4l2loopback module)")?
+    } else {
+        output.to_string()
+    };
+    let input = if is_auto(input) {
+        cams.iter()
+            .find(|c| c.is_capture && !c.is_loopback && !c.is_metadata)
+            .map(|c| c.path.clone())
+            .ok_or("No physical webcam found")?
+    } else {
+        input.to_string()
+    };
+    if input == output {
+        return Err(format!("Camera input and virtual output are both {input}"));
+    }
+    Ok((input, output))
+}
+
 pub fn build_devices_payload(include_all: bool) -> DevicesPayload {
     let (mics, speakers, def_src, def_sink) = list_audio_devices(include_all, include_all);
     let all_cams = list_v4l2_sysfs_devices();
@@ -597,5 +626,45 @@ mod tests {
         assert!(!devs[3].is_monitor);
         assert!(devs[4].is_monitor);
         assert!(!devs[4].is_virtual);
+    }
+}
+
+#[cfg(test)]
+mod camera_resolve_tests {
+    use super::*;
+
+    fn cam(path: &str, is_loopback: bool, is_metadata: bool) -> CameraDeviceSummary {
+        CameraDeviceSummary {
+            path: path.into(),
+            driver: String::new(),
+            card: String::new(),
+            bus_info: String::new(),
+            is_capture: !is_metadata,
+            is_output: is_loopback,
+            is_metadata,
+            is_loopback,
+            formats: Vec::new(),
+            modes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn auto_picks_physical_input_and_loopback_output() {
+        let cams = [
+            cam("/dev/video0", false, false),
+            cam("/dev/video1", false, true),
+            cam("/dev/video10", true, false),
+        ];
+        assert_eq!(
+            resolve_camera_devices("auto", "auto", &cams).unwrap(),
+            ("/dev/video0".into(), "/dev/video10".into())
+        );
+        assert_eq!(
+            resolve_camera_devices("/dev/video7", "", &cams).unwrap().0,
+            "/dev/video7"
+        );
+        assert!(resolve_camera_devices("auto", "auto", &cams[..2]).is_err());
+        assert!(resolve_camera_devices("auto", "auto", &cams[2..]).is_err());
+        assert!(resolve_camera_devices("/dev/video10", "auto", &cams).is_err());
     }
 }

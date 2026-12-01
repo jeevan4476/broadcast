@@ -20,6 +20,34 @@ fn read_proc_comm(pid_dir: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// `root` plus every process descended from it, read from `proc_root/<pid>/stat`.
+pub fn process_tree(root: u32, proc_root: &Path) -> HashSet<u32> {
+    let parents: Vec<(u32, u32)> = fs::read_dir(proc_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            let stat = fs::read_to_string(e.path().join("stat")).ok()?;
+            // `pid (comm) state ppid ...`; comm may itself contain spaces or parentheses.
+            let rest = &stat[stat.rfind(')')? + 1..];
+            Some((pid, rest.split_whitespace().nth(1)?.parse().ok()?))
+        })
+        .collect();
+    let mut tree = HashSet::from([root]);
+    loop {
+        let before = tree.len();
+        for (pid, parent) in &parents {
+            if tree.contains(parent) {
+                tree.insert(*pid);
+            }
+        }
+        if tree.len() == before {
+            return tree;
+        }
+    }
+}
+
 /// Return external processes holding open file descriptors pointing to `device_path`.
 ///
 /// Scans `proc_root/<pid>/fd/*` directly via `std::fs` (zero subprocess overhead).
@@ -100,6 +128,18 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn process_tree_follows_grandchildren() {
+        let root = std::env::temp_dir().join(format!("nvb_tree_{}", std::process::id()));
+        for (pid, ppid) in [(10, 1), (11, 10), (12, 11), (20, 1)] {
+            let d = root.join(pid.to_string());
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("stat"), format!("{pid} (a) b) S {ppid} 0 0")).unwrap();
+        }
+        assert_eq!(process_tree(10, &root), HashSet::from([10, 11, 12]));
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn scans_synthetic_proc_and_excludes_own_pid() {

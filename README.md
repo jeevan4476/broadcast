@@ -71,7 +71,7 @@ cd ..
 Required for ONNX Runtime CUDA shared libraries (`libonnxruntime.so*`), downloading `rvm_mobilenetv3_fp32.onnx`, or using the Python fallback:
 
 ```bash
-./install-deps.sh --venv
+./install-deps.sh --models
 ```
 
 ### 3. Electron desktop UI dependencies (Bun only)
