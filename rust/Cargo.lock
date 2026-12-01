@@ -1519,6 +1519,7 @@ dependencies = [
  "libc",
  "nvb-core",
  "ort",
+ "rayon",
  "serde",
  "serde_json",
  "thiserror",

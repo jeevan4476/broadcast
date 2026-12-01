@@ -1,6 +1,9 @@
 //! On-demand webcam debounce, V4L2 mode selection, and pure-Rust GPU/CPU video effects.
 
+pub mod composite;
 pub mod effects;
+pub mod eye_contact;
+pub mod face;
 pub mod v4l2_controls;
 
 use serde::{Deserialize, Serialize};
@@ -10,6 +13,7 @@ pub use effects::{
     build_preset_background, find_onnxruntime_dylib, parse_hex_color, CameraEffectsConfig, FaceBox,
     PortraitSegmenter, RgbFrame, VideoEffectsPipeline,
 };
+pub use face::{build_face_analyzer, FaceAnalyzer, FaceLandmarks, SkinFallback};
 pub use nvb_core::camera_state::CameraState;
 
 /// Tracks continuous idle time after v4l2loopback consumers drop to 0 before releasing the camera.

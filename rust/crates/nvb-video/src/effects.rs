@@ -126,6 +126,9 @@ pub struct CameraEffectsConfig {
     pub remove_chroma_color: String,
     pub auto_frame_enabled: bool,
     pub auto_frame_zoom: f32,
+    pub eye_contact_enabled: bool,
+    pub eye_contact_strength: f32,
+    pub eye_contact_look_away: bool,
     pub video_noise_removal_enabled: bool,
     pub video_noise_removal_strength: f32,
     pub key_light_enabled: bool,
@@ -150,6 +153,8 @@ impl CameraEffectsConfig {
             key_light_intensity: 0.55,
             vignette_strength: 0.4,
             vignette_face_tracking: true,
+            eye_contact_strength: 0.7,
+            eye_contact_look_away: true,
             ..Self::default()
         };
         let Some(obj) = val.as_object() else {
@@ -186,6 +191,16 @@ impl CameraEffectsConfig {
                 cfg.remove_enabled = e.get("enabled").and_then(Value::as_bool).unwrap_or(false);
                 if let Some(c) = e.get("chromaColor").and_then(Value::as_str) {
                     cfg.remove_chroma_color = c.to_string();
+                }
+            }
+            if let Some(e) = eff.get("eye_contact").and_then(Value::as_object) {
+                cfg.eye_contact_enabled =
+                    e.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                if let Some(v) = e.get("strength").and_then(Value::as_f64) {
+                    cfg.eye_contact_strength = (v as f32).clamp(0.0, 1.0);
+                }
+                if let Some(v) = e.get("lookAway").and_then(Value::as_bool) {
+                    cfg.eye_contact_look_away = v;
                 }
             }
             if let Some(e) = eff.get("auto_frame").and_then(Value::as_object) {
@@ -402,7 +417,7 @@ pub fn find_onnxruntime_dylib() -> Option<PathBuf> {
     None
 }
 
-fn get_ort_env() -> Option<&'static Environment> {
+pub(crate) fn get_ort_env() -> Option<&'static Environment> {
     ORT_ENV
         .get_or_init(|| {
             let dylib = find_onnxruntime_dylib()?;
@@ -680,7 +695,7 @@ fn resize_f32_bilinear(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) 
     dst
 }
 
-fn resize_rgb_bilinear(src: &RgbFrame, dw: usize, dh: usize) -> RgbFrame {
+pub(crate) fn resize_rgb_bilinear(src: &RgbFrame, dw: usize, dh: usize) -> RgbFrame {
     if src.width == dw && src.height == dh {
         return src.clone();
     }
@@ -727,7 +742,7 @@ fn resize_rgb_bilinear(src: &RgbFrame, dw: usize, dh: usize) -> RgbFrame {
 }
 
 /// Fast separable box blur (3 passes approximate Gaussian blur in O(N) time!).
-fn fast_blur_rgb(src: &RgbFrame, radius: usize) -> RgbFrame {
+pub(crate) fn fast_blur_rgb(src: &RgbFrame, radius: usize) -> RgbFrame {
     let w = src.width;
     let h = src.height;
     let r = radius.max(1);
@@ -842,7 +857,8 @@ pub fn build_preset_background(preset: &str, width: usize, height: usize) -> Rgb
     frame
 }
 
-fn alpha_blend_in_place(fg: &mut RgbFrame, bg: &RgbFrame, alpha: &[f32]) {
+#[cfg(test)]
+pub(crate) fn alpha_blend_in_place(fg: &mut RgbFrame, bg: &RgbFrame, alpha: &[f32]) {
     let n_pix = fg.width * fg.height;
     for (i, &av) in alpha.iter().enumerate().take(n_pix) {
         let a = (av.clamp(0.0, 1.0) * 256.0) as u16;
@@ -860,6 +876,9 @@ fn alpha_blend_in_place(fg: &mut RgbFrame, bg: &RgbFrame, alpha: &[f32]) {
 pub struct VideoEffectsPipeline {
     pub tracker: AutoFrameTracker,
     pub segmenter: PortraitSegmenter,
+    pub analyzer: Box<dyn crate::face::FaceAnalyzer>,
+    /// Landmarks from the most recent analysed frame (consumed by Auto Frame / Eye Contact).
+    pub last_landmarks: Option<crate::face::FaceLandmarks>,
     prev_denoise: Option<Vec<u8>>,
     cached_bg_key: Option<(String, String, usize, usize)>,
     cached_bg: Option<RgbFrame>,
@@ -871,6 +890,12 @@ impl VideoEffectsPipeline {
         Self {
             tracker: AutoFrameTracker::default(),
             segmenter: PortraitSegmenter::new(preferred_backend),
+            analyzer: crate::face::build_face_analyzer(if preferred_backend == "fast_portrait" {
+                "skin"
+            } else {
+                "auto"
+            }),
+            last_landmarks: None,
             prev_denoise: None,
             cached_bg_key: None,
             cached_bg: None,
@@ -880,6 +905,7 @@ impl VideoEffectsPipeline {
 
     pub fn reset(&mut self) {
         self.segmenter.reset();
+        self.last_landmarks = None;
         self.prev_denoise = None;
         self.cached_bg_key = None;
         self.cached_bg = None;
@@ -905,16 +931,30 @@ impl VideoEffectsPipeline {
 
         // 2. Face tracking (only when needed)
         let need_face = cfg.auto_frame_enabled
+            || cfg.eye_contact_enabled
             || cfg.key_light_enabled
             || cfg.vignette_enabled
             || (self.segmenter.backend_name == "fast_portrait"
                 && (cfg.blur_enabled || cfg.replace_enabled || cfg.remove_enabled));
-        let mut face = if need_face {
-            self.tracker.detect_face(&work)
+        self.last_landmarks = if need_face {
+            self.analyzer.analyze(&work)
         } else {
             None
         };
+        let mut face = self.last_landmarks.as_ref().map(|l| l.tracking_box());
         let (mut fcx, mut fcy) = self.tracker.update(face);
+
+        // 2b. Eye Contact (iris gaze redirection, before the Auto Frame crop)
+        if cfg.eye_contact_enabled {
+            if let Some(lm) = self.last_landmarks.as_ref() {
+                crate::eye_contact::apply_eye_contact(
+                    &mut work,
+                    lm,
+                    cfg.eye_contact_strength,
+                    cfg.eye_contact_look_away,
+                );
+            }
+        }
 
         // 3. Auto Frame crop & zoom
         if cfg.auto_frame_enabled {
@@ -948,13 +988,8 @@ impl VideoEffectsPipeline {
         // 5. Background Blur / Replace / Remove
         if cfg.blur_enabled {
             if let Some(ref a) = alpha {
-                let bw = (work.width / 4).max(160);
-                let bh = (work.height / 4).max(90);
-                let small = resize_rgb_bilinear(&work, bw, bh);
                 let radius = (2.0 + 7.0 * cfg.blur_strength.clamp(0.0, 1.0)).round() as usize;
-                let blurred_small = fast_blur_rgb(&small, radius);
-                let blurred = resize_rgb_bilinear(&blurred_small, work.width, work.height);
-                alpha_blend_in_place(&mut work, &blurred, a);
+                crate::composite::blur_composite(&mut work, a, radius);
             }
         } else if cfg.replace_enabled {
             if let Some(ref a) = alpha {
@@ -964,7 +999,7 @@ impl VideoEffectsPipeline {
                     work.width,
                     work.height,
                 );
-                alpha_blend_in_place(&mut work, &bg, a);
+                crate::composite::alpha_blend_rows(&mut work, &bg, a);
             }
         } else if cfg.remove_enabled {
             if let Some(ref a) = alpha {
@@ -1283,5 +1318,53 @@ mod tests {
         assert_eq!(out.height, 180);
         assert_eq!(out.to_yuyv().len(), 320 * 180 * 2);
         assert_ne!(out.data, frame.data);
+    }
+
+    #[test]
+    fn auto_frame_follows_landmarks_not_orange_distractor() {
+        use crate::face::{
+            FaceAnalyzer, FaceLandmarks, LEFT_IRIS_CENTER, NOSE_TIP, NUM_LANDMARKS,
+            RIGHT_IRIS_CENTER,
+        };
+        struct Fixed;
+        impl FaceAnalyzer for Fixed {
+            fn analyze(&mut self, _f: &RgbFrame) -> Option<FaceLandmarks> {
+                let mut pts = vec![[0.3f32, 0.4]; NUM_LANDMARKS];
+                pts[LEFT_IRIS_CENTER] = [0.27, 0.38];
+                pts[RIGHT_IRIS_CENTER] = [0.33, 0.38];
+                pts[NOSE_TIP] = [0.30, 0.45];
+                Some(FaceLandmarks {
+                    pts,
+                    bbox: FaceBox {
+                        cx: 0.3,
+                        cy: 0.42,
+                        w: 0.2,
+                        h: 0.3,
+                    },
+                    score: 0.9,
+                })
+            }
+            fn backend_name(&self) -> &'static str {
+                "fixed"
+            }
+        }
+        // Large skin-tone block at (0.8, 0.7) would drag the skin heuristic there.
+        let mut frame = RgbFrame::new(320, 180);
+        for y in 90..160 {
+            for x in 200..300 {
+                let p = (y * 320 + x) * 3;
+                frame.data[p..p + 3].copy_from_slice(&[224, 172, 140]);
+            }
+        }
+        let mut pipe = VideoEffectsPipeline::new("fast_portrait");
+        pipe.analyzer = Box::new(Fixed);
+        let cfg = CameraEffectsConfig::from_json_value(&serde_json::json!({
+            "effects": {"auto_frame": {"enabled": true, "zoom": 0.5}}
+        }));
+        for _ in 0..30 {
+            pipe.process_frame(&frame, &cfg);
+        }
+        assert!((pipe.tracker.cx - 0.3).abs() < 0.05, "{}", pipe.tracker.cx);
+        assert!((pipe.tracker.cy - 0.4).abs() < 0.05, "{}", pipe.tracker.cy);
     }
 }
