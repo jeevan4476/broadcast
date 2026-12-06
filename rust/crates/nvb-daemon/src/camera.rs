@@ -3,6 +3,8 @@
 
 use std::env;
 use std::io::{BufRead, BufReader};
+#[cfg(target_os = "linux")]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -47,6 +49,23 @@ impl Worker {
     }
 }
 
+/// Return freed heap pages to the OS (glibc only; a no-op elsewhere).
+///
+/// Called after the camera worker exits and after an offline file job
+/// ends, so transient allocations do not linger as daemon PSS. This is
+/// deliberately not called from any audio code path.
+pub(crate) fn reclaim_heap() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: `malloc_trim(0)` is a glibc-only call that releases all free
+    // heap top pages; `0` selects the main arena. It is safe to call from
+    // any thread at any time outside allocation-critical sections, and we
+    // only call it at worker/job teardown points where no heap invariant
+    // is being held across the call.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 fn worker_binary() -> Option<PathBuf> {
     env::var("NVB_CAMERA_WORKER")
         .ok()
@@ -76,6 +95,24 @@ fn spawn_worker(bin: &Path, args: &[String], preview: Option<PreviewTx>) -> Resu
         } else {
             Stdio::null()
         });
+    // The kernel kills the worker when this daemon dies (even on SIGKILL),
+    // so a crashed daemon never orphans a process holding the webcam or
+    // the virtual camera. Matches die_with_parent() in nvb-camera-worker.
+    #[cfg(target_os = "linux")]
+    // SAFETY: prctl/getppid/raise are async-signal-safe and touch no memory;
+    // the closure runs in the forked child before exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // Parent already died between fork and prctl: do not linger.
+            if libc::getppid() == 1 {
+                libc::raise(libc::SIGKILL);
+            }
+            Ok(())
+        });
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("worker spawn failed: {e}"))?;
@@ -200,6 +237,7 @@ impl CameraController {
         }
         // Cleared after the reader joined so a late frame cannot repopulate the preview.
         self.preview.send_replace(None);
+        reclaim_heap();
     }
 
     /// Spawn the webcam worker for the current state.
@@ -529,6 +567,61 @@ mod tests {
         let t = cam.telemetry(&cfg);
         assert!(!t.running);
         assert_eq!(t.last_error, "webcam gone");
+    }
+
+    /// A worker spawned by a process that exits must be killed by the kernel
+    /// (PR_SET_PDEATHSIG), never orphaned. The inner run (env-gated) spawns
+    /// `sleep` through spawn_worker and exits; the outer run asserts the
+    /// sleep pid disappears.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_dies_with_parent_via_pdeathsig() {
+        if std::env::var_os("NVB_TEST_PDEATHSIG_SPAWNER").is_some() {
+            let w = spawn_worker(Path::new("sleep"), &["30".to_string()], None)
+                .expect("spawn sleep worker");
+            eprintln!("NVB_WORKER_PID={}", w.child.id());
+            std::process::exit(0);
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args([
+                "camera::tests::worker_dies_with_parent_via_pdeathsig",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("NVB_TEST_PDEATHSIG_SPAWNER", "1")
+            .output()
+            .expect("run spawner test binary");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let pid: u32 = text
+            .split("NVB_WORKER_PID=")
+            .nth(1)
+            .and_then(|rest| {
+                rest.split_whitespace()
+                    .next()?
+                    .trim_matches(|c: char| !c.is_ascii_digit())
+                    .parse()
+                    .ok()
+            })
+            .unwrap_or_else(|| panic!("spawner did not report a worker pid:\n{text}"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(
+                Instant::now() < deadline,
+                "worker pid {pid} orphaned after parent exit"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn reclaim_heap_is_callable() {
+        reclaim_heap();
     }
 
     #[test]

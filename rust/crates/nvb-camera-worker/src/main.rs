@@ -835,7 +835,9 @@ fn main() -> ExitCode {
         println!("{APP_NAME} nvb-camera-worker {APP_VERSION}");
         return ExitCode::SUCCESS;
     };
-    let res = match cmd {
+    // Local pool (NVB_VIDEO_THREADS, default min(cores/2, 8)) so worker
+    // parallelism never touches the process-global rayon pool.
+    let dispatch = move || match cmd {
         WorkerCmd::Stream {
             input,
             output,
@@ -879,6 +881,14 @@ fn main() -> ExitCode {
             config,
             backend,
         } => run_process_video(&in_path, &out_path, config.as_deref(), &backend).map(|()| None),
+    };
+    let res = match rayon::ThreadPoolBuilder::new()
+        .num_threads(nvb_video::video_threads())
+        .thread_name(|i| format!("nvb-video-{i}"))
+        .build()
+    {
+        Ok(pool) => pool.install(dispatch),
+        Err(_) => dispatch(),
     };
 
     match res {

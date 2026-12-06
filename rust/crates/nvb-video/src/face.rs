@@ -7,8 +7,10 @@
 //!   presence score then rejects false positives (arms, wood, warm walls).
 //! * [`SkinFallback`] is the legacy YCbCr heuristic (no landmarks, bbox only).
 //!
-//! Model files are resolved from the models dir by name; they are *not* in the
-//! download registry (they are produced by `scripts/convert_face_mesh.py`).
+//! Model files are resolved from the models dir by name. The file is in the
+//! download registry (`face_landmarks_with_iris`, optional) and fetched by
+//! `download-models`; `scripts/convert_face_mesh.py` is the maintainer-only
+//! tool that produces the release asset.
 
 use std::path::{Path, PathBuf};
 

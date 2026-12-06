@@ -980,7 +980,7 @@ fn main() -> ExitCode {
                 }
             }
             let payload = json!({
-                "ok": res.iter().all(|r| r.1),
+                "ok": nvb_core::model_download::all_required_succeeded(&res),
                 "results": res.iter().map(|(k, o, m)| (k.to_string(), json!({"ok": o, "message": m}))).collect::<serde_json::Map<_, _>>(),
                 "models": nvb_core::models::get_models_status_in(&dir, false),
             });

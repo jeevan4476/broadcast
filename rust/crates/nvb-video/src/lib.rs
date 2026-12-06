@@ -16,6 +16,36 @@ pub use effects::{
 pub use face::{build_face_analyzer, FaceAnalyzer, FaceLandmarks, SkinFallback};
 pub use nvb_core::camera_state::CameraState;
 
+/// Resolve the camera worker's rayon thread count from an optional
+/// `NVB_VIDEO_THREADS` value and the available parallelism.
+///
+/// Default (unset/invalid/zero): `min(available / 2, 8)` (at least 1) —
+/// measured to keep full 720p throughput while using far fewer cores and
+/// threads than the global pool. Explicit values are clamped to
+/// `available`.
+pub fn resolve_video_threads(env_val: Option<&str>, available: usize) -> usize {
+    let available = available.max(1);
+    let default = (available / 2).clamp(1, 8);
+    match env_val
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        Some(n) => n.min(available),
+        None => default,
+    }
+}
+
+/// Thread count for the worker's local rayon pool (`NVB_VIDEO_THREADS`).
+pub fn video_threads() -> usize {
+    let available = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    resolve_video_threads(
+        std::env::var("NVB_VIDEO_THREADS").ok().as_deref(),
+        available,
+    )
+}
+
 /// Tracks continuous idle time after v4l2loopback consumers drop to 0 before releasing the camera.
 /// Matches `nv_broadcast/loopback_monitor.py::OnDemandDebounce`.
 #[derive(Debug, Clone, PartialEq)]
@@ -173,6 +203,27 @@ mod tests {
         let (fmt_fb, fps_fb) = choose_best_pixel_format(&dev, 1920, 1080, true);
         assert_eq!(fmt_fb, v4l2["best_fallback_1080p"][0].as_str().unwrap());
         assert_eq!(fps_fb, v4l2["best_fallback_1080p"][1].as_f64().unwrap());
+    }
+
+    #[test]
+    fn video_threads_default_is_half_parallelism_capped_at_eight() {
+        assert_eq!(resolve_video_threads(None, 24), 8);
+        assert_eq!(resolve_video_threads(None, 16), 8);
+        assert_eq!(resolve_video_threads(None, 8), 4);
+        assert_eq!(resolve_video_threads(None, 2), 1);
+        assert_eq!(resolve_video_threads(None, 1), 1);
+        assert_eq!(resolve_video_threads(None, 0), 1);
+    }
+
+    #[test]
+    fn video_threads_env_override_is_clamped_and_validated() {
+        assert_eq!(resolve_video_threads(Some("4"), 24), 4);
+        assert_eq!(resolve_video_threads(Some(" 12 "), 24), 12);
+        assert_eq!(resolve_video_threads(Some("64"), 24), 24);
+        assert_eq!(resolve_video_threads(Some("0"), 24), 8);
+        assert_eq!(resolve_video_threads(Some("-3"), 24), 8);
+        assert_eq!(resolve_video_threads(Some("abc"), 24), 8);
+        assert_eq!(resolve_video_threads(Some(""), 24), 8);
     }
 
     #[test]

@@ -86,7 +86,9 @@ class PythonReferenceAdapter(TargetAdapter):
     def run_audio_latency(self, profile: str = "quick", frames: int | None = None) -> dict[str, Any]:
         return self._suite("audio_latency")
 
-    def run_memory(self, profile: str = "quick", soak_sec: int = 0) -> dict[str, Any]:
+    def run_memory(
+        self, profile: str = "quick", soak_sec: int = 0, include_audio_memory: bool = False
+    ) -> dict[str, Any]:
         return self._suite("memory")
 
     def run_video(self, profile: str = "quick", out_dir: Path | None = None, live_camera: bool = False) -> dict[str, Any]:

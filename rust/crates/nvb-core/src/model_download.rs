@@ -188,6 +188,16 @@ pub(crate) fn ensure_spec(
     }
 }
 
+/// Overall success for a download run: every *required* entry succeeded.
+/// Optional registry entries (e.g. `face_landmarks_with_iris`) may fail
+/// without failing the run; keys not in the model registry (runtime
+/// wheels) always count as required.
+pub fn all_required_succeeded(results: &[(&str, bool, String)]) -> bool {
+    results
+        .iter()
+        .all(|(key, ok, _)| *ok || find_model_spec(key).is_some_and(|s| s.optional))
+}
+
 /// Python `ensure_models()`: every registry key in order.
 pub fn ensure_all_models(
     dir: &Path,
@@ -227,6 +237,7 @@ mod tests {
             purpose: "",
             size_mb: 0.0,
             expected_sha256: Some(sha(data)),
+            optional: false,
         }
     }
 
@@ -371,6 +382,77 @@ mod tests {
         for d in [dir, src] {
             let _ = fs::remove_dir_all(d);
         }
+    }
+
+    fn face_spec_with_hash_of(data: &[u8]) -> ModelSpec {
+        let mut s = *crate::models::find_model_spec("face_landmarks_with_iris")
+            .expect("face_landmarks_with_iris registered");
+        s.expected_sha256 = Some(sha(data));
+        s
+    }
+
+    #[test]
+    fn face_mesh_good_hash_installs_under_registry_filename() {
+        let data = payload();
+        let dir = tempdir("face_ok");
+        let url = serve(data.clone(), 1);
+        let s = face_spec_with_hash_of(&data);
+        let p = download_from_url(&s, &url, &dir, &|_, _| {}, DOWNLOAD_TIMEOUT).unwrap();
+        assert_eq!(p, dir.join("face_landmarks_with_iris.onnx"));
+        assert_eq!(fs::read(&p).unwrap(), data);
+        assert!(!dir.join("face_landmarks_with_iris.onnx.part").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn face_mesh_bad_hash_is_rejected_and_not_left_behind() {
+        let data = payload();
+        let dir = tempdir("face_bad");
+        let url = serve(data.clone(), 1);
+        let s = face_spec_with_hash_of(b"not the face mesh");
+        let e = download_from_url(&s, &url, &dir, &|_, _| {}, DOWNLOAD_TIMEOUT).unwrap_err();
+        assert!(e.contains("SHA-256 mismatch"), "{e}");
+        assert!(!dir.join("face_landmarks_with_iris.onnx").exists());
+        assert!(!dir.join("face_landmarks_with_iris.onnx.part").exists());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn face_mesh_already_installed_is_skipped() {
+        let data = payload();
+        let dir = tempdir("face_have");
+        fs::write(dir.join("face_landmarks_with_iris.onnx"), &data).unwrap();
+        let s = face_spec_with_hash_of(&data);
+        let (ok, msg) = ensure_spec(
+            &s,
+            "http://127.0.0.1:1/x",
+            &dir,
+            &|_, _| {},
+            DOWNLOAD_TIMEOUT,
+        );
+        assert!(ok, "{msg}");
+        assert!(
+            msg.starts_with("face_landmarks_with_iris already installed at "),
+            "{msg}"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn optional_face_mesh_failure_does_not_fail_required_run() {
+        let ok_run: Vec<(&str, bool, String)> = vec![
+            ("rvm_mobilenetv3", true, "ok".into()),
+            ("face_landmarks_with_iris", false, "404".into()),
+        ];
+        assert!(all_required_succeeded(&ok_run));
+        let bad_run: Vec<(&str, bool, String)> = vec![
+            ("rvm_mobilenetv3", false, "404".into()),
+            ("face_landmarks_with_iris", false, "404".into()),
+        ];
+        assert!(!all_required_succeeded(&bad_run));
+        // Runtime-wheel keys are not in the model registry: always required.
+        let wheel_run: Vec<(&str, bool, String)> = vec![("onnxruntime_gpu", false, "boom".into())];
+        assert!(!all_required_succeeded(&wheel_run));
     }
 
     #[test]

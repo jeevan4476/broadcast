@@ -18,6 +18,9 @@ pub struct ModelSpec {
     pub purpose: &'static str,
     pub size_mb: f64,
     pub expected_sha256: Option<&'static str>,
+    /// Optional models (only used by specific effects) may fail to download
+    /// without failing the whole `download-models` run.
+    pub optional: bool,
 }
 
 pub const MODEL_REGISTRY: &[ModelSpec] = &[
@@ -28,6 +31,7 @@ pub const MODEL_REGISTRY: &[ModelSpec] = &[
         purpose: "Recurrent neural video matting (CUDA/CPU) for Background Blur/Replace/Remove & Key Light",
         size_mb: 14.4,
         expected_sha256: Some("88d4531297118f595bf2fd60f6f566aec2e559393802d1f436c380f0cbbd2828"),
+        optional: false,
     },
     ModelSpec {
         key: "selfie_segmenter",
@@ -36,6 +40,7 @@ pub const MODEL_REGISTRY: &[ModelSpec] = &[
         purpose: "MediaPipe fast portrait segmentation fallback",
         size_mb: 0.25,
         expected_sha256: Some("191ac9529ae506ee0beefa6b2c945a172dab9d07d1e802a290a4e4038226658b"),
+        optional: false,
     },
     ModelSpec {
         key: "face_landmarker",
@@ -44,6 +49,16 @@ pub const MODEL_REGISTRY: &[ModelSpec] = &[
         purpose: "MediaPipe 478-point face & iris landmarker for Auto Frame, Eye Contact, Key Light & Vignette",
         size_mb: 3.6,
         expected_sha256: Some("64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"),
+        optional: false,
+    },
+    ModelSpec {
+        key: "face_landmarks_with_iris",
+        filename: "face_landmarks_with_iris.onnx",
+        url: "https://github.com/jeevan4476/broadcast/releases/download/models-v1/face_landmarks_with_iris.onnx",
+        purpose: "ONNX face mesh + iris landmarker for Eye Contact and landmark-based face effects (optional; skin-tracker fallback otherwise)",
+        size_mb: 4.9,
+        expected_sha256: Some("9b656c6301b484b103e522ae70acb1443f9818f3c65fdb51265c83711fde09be"),
+        optional: true,
     },
 ];
 
@@ -57,6 +72,14 @@ pub struct ModelStatus {
     pub sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256_verified: Option<bool>,
+    /// True only for optional registry entries (additive; required models
+    /// keep their previous serialized shape).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub optional: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 pub fn find_model_spec(key: &str) -> Option<&'static ModelSpec> {
@@ -139,6 +162,7 @@ pub fn get_models_status_in(dir: &Path, include_hash: bool) -> BTreeMap<String, 
                 purpose: spec.purpose.to_string(),
                 sha256,
                 sha256_verified,
+                optional: spec.optional,
             },
         );
     }
@@ -168,6 +192,24 @@ mod tests {
     }
 
     #[test]
+    fn face_landmarks_with_iris_is_registered_as_optional() {
+        let spec = find_model_spec("face_landmarks_with_iris").expect("face mesh spec");
+        assert_eq!(spec.filename, "face_landmarks_with_iris.onnx");
+        assert_eq!(
+            spec.url,
+            "https://github.com/jeevan4476/broadcast/releases/download/models-v1/face_landmarks_with_iris.onnx"
+        );
+        assert_eq!(
+            spec.expected_sha256,
+            Some("9b656c6301b484b103e522ae70acb1443f9818f3c65fdb51265c83711fde09be")
+        );
+        assert!(spec.optional, "face mesh must not fail download-models");
+        for other in MODEL_REGISTRY.iter().filter(|s| s.key != spec.key) {
+            assert!(!other.optional, "{} stays required", other.key);
+        }
+    }
+
+    #[test]
     fn sha256_verification_and_registry_status() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -186,7 +228,9 @@ mod tests {
         assert!(!verify_file_sha256(&sample_path, "0000").unwrap());
 
         let status = get_models_status_in(&dir, true);
-        assert_eq!(status.len(), 3);
+        assert_eq!(status.len(), 4);
+        assert!(status.contains_key("face_landmarks_with_iris"));
+        assert!(!status["face_landmarks_with_iris"].installed);
         assert!(status["selfie_segmenter"].installed);
         assert_eq!(status["selfie_segmenter"].size_bytes, 2048);
         assert_eq!(

@@ -76,7 +76,7 @@ jobs:
 
       - name: Lint shell scripts
         run: |
-          bash -n nv-broadcast install-deps.sh
+          bash -n nv-broadcast install-deps.sh scripts/e2e_camera.sh
           shellcheck nv-broadcast install-deps.sh
 
   rust:

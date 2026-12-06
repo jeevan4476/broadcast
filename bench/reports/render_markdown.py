@@ -221,7 +221,13 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append(f"| Lifecycle Checkpoint | Baseline (PSS / VRAM) | {py_label} (PSS / RSS / VRAM) | Rust (PSS / VRAM) |")
         lines.append("| --- | ---: | ---: | ---: |")
         r_st = (s3.get("rust") or {}).get("status", "—")
-        for cp in ("idle_standby", "active_audio_call", "active_video_cpu", "active_video_cuda", "post_call_idle"):
+        for cp in (
+            "idle_standby",
+            "active_video_cpu",
+            "active_video_cuda",
+            "post_call_idle",
+            "audio_retained_info",
+        ):
             b = ((s3.get("baseline") or {}).get("checkpoints") or {}).get(cp)
             p = ((s3.get("python") or {}).get("checkpoints") or {}).get(cp)
             r = ((s3.get("rust") or {}).get("checkpoints") or {}).get(cp)
@@ -231,11 +237,13 @@ def render_markdown(report: dict[str, Any]) -> str:
                 if p
                 else "—"
             )
-            r_c = (
-                f"{r['pss_mb']:.1f} MB / {r['process_vram_mib']:.0f} MiB"
-                if r
-                else (f"`{r_st}`" if "rust" in targets else "—")
-            )
+            if r:
+                r_c = f"{r['pss_mb']:.1f} MB / {r['process_vram_mib']:.0f} MiB"
+            elif cp == "audio_retained_info":
+                # Opt-in checkpoint: absent by default, not a pending state.
+                r_c = "—"
+            else:
+                r_c = f"`{r_st}`" if "rust" in targets else "—"
             lines.append(f"| `{cp}` | {b_c} | {p_c} | {r_c} |")
         live = (s3.get("python") or {}).get("live_systemd_service")
         if live:

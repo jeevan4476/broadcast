@@ -11,3 +11,4 @@ image.workspace = true
 nvb-core.workspace = true
 nvb-video.workspace = true
 serde_json.workspace = true
+rayon = "1.12.0"

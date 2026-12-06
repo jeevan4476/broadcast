@@ -49,6 +49,28 @@ pub fn neural_ai_runtime_check(
     (ok, detail)
 }
 
+pub const FACE_LANDMARKS_HINT: &str = "Run: nv-broadcast download-models";
+
+/// Pure selection for the doctor face-mesh check: `(status, detail)`.
+/// The model is optional (eye contact / landmark effects fall back to the
+/// skin tracker), so a missing file is a warning, never a failure.
+pub fn face_landmarks_check(installed: bool) -> (&'static str, String) {
+    if installed {
+        (
+            "ok",
+            "face_landmarks_with_iris.onnx installed (eye contact / face mesh available)"
+                .to_string(),
+        )
+    } else {
+        (
+            "warn",
+            format!(
+                "face_landmarks_with_iris.onnx missing (eye contact uses the skin-tracker fallback). {FACE_LANDMARKS_HINT}"
+            ),
+        )
+    }
+}
+
 /// Ask the camera worker which backends really load (it is the only process that links
 /// ONNX Runtime). `None` if it is missing, fails or takes over 30 s.
 fn probe_camera_worker() -> Option<Value> {
@@ -193,6 +215,21 @@ pub fn run_doctor() -> Value {
         "detail": detail,
     }));
 
+    let face_installed = crate::models::get_models_status_in(&crate::models::models_dir(), false)
+        .get("face_landmarks_with_iris")
+        .is_some_and(|s| s.installed);
+    let (face_status, face_detail) = face_landmarks_check(face_installed);
+    if !face_installed {
+        next_steps.push(format!(
+            "Face mesh model missing (optional): {FACE_LANDMARKS_HINT}"
+        ));
+    }
+    checks.push(json!({
+        "name": "face_landmarks",
+        "status": face_status,
+        "detail": face_detail,
+    }));
+
     json!({
         "engine": "rust",
         "version": APP_VERSION,
@@ -242,6 +279,23 @@ pub fn format_doctor_text(report: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn face_landmarks_check_reports_availability_and_hint() {
+        let (status, detail) = face_landmarks_check(true);
+        assert_eq!(status, "ok");
+        assert!(
+            detail.contains("face_landmarks_with_iris.onnx installed"),
+            "{detail}"
+        );
+        let (status, detail) = face_landmarks_check(false);
+        assert_eq!(status, "warn");
+        assert!(
+            detail.contains("face_landmarks_with_iris.onnx missing"),
+            "{detail}"
+        );
+        assert!(detail.contains("nv-broadcast download-models"), "{detail}");
+    }
 
     #[test]
     fn gpu_without_ort_gets_download_hint() {

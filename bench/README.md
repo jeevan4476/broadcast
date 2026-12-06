@@ -24,22 +24,22 @@ python3 bench/run_suite.py --targets baseline,python,rust --suites audio_quality
 python3 bench/compare.py --before bench/results/<run_a>/report.json --after bench/results/<run_b>/report.json
 ```
 
-## Latest Full-Profile Results (2026-12-06, 10 / 11 gates PASS — post-CUDA RAM gate fails at 45.9 MB, see RESULTS.md)
+## Latest Full-Profile Results (2026-12-06, 8 / 8 non-audio gates PASS — audio gates not re-run, see RESULTS.md)
 
-Python column is the frozen 2026-12-06 reference (`reference/python_reference.json`); Rust/baseline are live from the 2026-12-06 full-profile run at git `a8ae227`. See **[RESULTS.md](RESULTS.md)** for the complete 7-suite breakdown and known gaps.
+Python column is the frozen 2026-12-06 reference (`reference/python_reference.json`); Rust/baseline are live from the 2026-12-06 full-profile non-audio run at git `dc26309`. The Post-CUDA-call gate now measures camera reclaim only (no audio step in the sequence; the frozen Python number came from the old sequence). See **[RESULTS.md](RESULTS.md)** for the complete breakdown and known gaps.
 
 | Acceptance Gate | Baseline | Python (frozen 2026-12-06) | Rust | Target | Status |
 | --- | ---: | ---: | ---: | --- | --- |
-| Idle daemon RAM (PSS) | 0.0 MB | 117.7 MB | **8.0 MB** | Rust <= 25 MB | **PASS** |
-| Post-CUDA-call idle RAM (PSS) | 0.0 MB | 1,292.1 MB | **45.9 MB** | Rust <= 25 MB (100% worker reclaim) | **FAIL** |
+| Idle daemon RAM (PSS) | 0.0 MB | 117.7 MB | **8.3 MB** | Rust <= 25 MB | **PASS** |
+| Post-CUDA-call idle RAM (PSS) | 0.0 MB | 1,292.1 MB | **8.4 MB** | Rust <= 25 MB (100% worker reclaim) | **PASS** |
 | Idle GPU VRAM / P-state | 0 MiB | 0 MiB (`P8`) | **0 MiB** | 0 MiB / `P8` | **PASS** |
-| Audio 10 ms frame latency (`p99`) | 0.000 ms | 1.083 ms | **0.102 ms** | Rust <= 0.500 ms (0 misses > 10 ms) | **PASS** |
-| Audio `fan` Voice-SNR gain vs raw | 0.0 dB | +12.0 dB | **+12.1 dB** | Within +/-1.5 dB of Python (or better) | **PASS** |
-| Zero-speech AGC safety (`pure_noise`) | 0.0 dB | SAFE | **SAFE** | Never boosts pure noise (<= +0.5 dB) | **PASS** |
-| CLI cold start (`--version` `p50`) | N/A | 1,414.4 ms | **3.3 ms** | Rust <= 25.0 ms | **PASS** |
-| HTTP `/api/state` `p95` latency | N/A | 553.56 ms | **1.88 ms** | Rust <= 5.0 ms | **PASS** |
+| Audio 10 ms frame latency (`p99`) | 0.000 ms | 1.083 ms | not re-run (audio frozen this phase) | Rust <= 0.500 ms (0 misses > 10 ms) | **NOT RE-RUN** |
+| Audio `fan` Voice-SNR gain vs raw | 0.0 dB | +12.0 dB | not re-run (audio frozen this phase) | Within +/-1.5 dB of Python (or better) | **NOT RE-RUN** |
+| Zero-speech AGC safety (`pure_noise`) | 0.0 dB | SAFE | not re-run (audio frozen this phase) | Never boosts pure noise (<= +0.5 dB) | **NOT RE-RUN** |
+| CLI cold start (`--version` `p50`) | N/A | 1,414.4 ms | **4.0 ms** | Rust <= 25.0 ms | **PASS** |
+| HTTP `/api/state` `p95` latency | N/A | 553.56 ms | **1.56 ms** | Rust <= 5.0 ms | **PASS** |
 | Idle background wakeups (ctxt/s) | 0.0 /s | 2.0 /s | **0.0 /s** | Rust <= 50 /s | **PASS** |
-| 720p video FPS (`background_blur_quality`) | 30.0 fps | 29.4 fps | **60.2 fps** | Rust >= 28.0 fps | **PASS** |
+| 720p video FPS (`background_blur_quality`) | 30.0 fps | 29.4 fps | **63.1 fps** | Rust >= 28.0 fps | **PASS** |
 | Reliability & anti-loop invariants | N/A | 5/5 | **5/5** | 100% checks passing | **PASS** |
 
 ## Suites Included

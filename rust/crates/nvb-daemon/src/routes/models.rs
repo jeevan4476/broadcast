@@ -14,7 +14,7 @@ use crate::{unauthorized, AppState};
 /// Python payload: `{ok, results: {key: {ok, message}}, models}`.
 pub fn download_payload(dir: &std::path::Path) -> Value {
     let res = nvb_core::model_download::ensure_all_models(dir, &|_, _, _| {});
-    let ok = res.iter().all(|r| r.1);
+    let ok = nvb_core::model_download::all_required_succeeded(&res);
     let mut results = Map::new();
     for (k, o, m) in res {
         results.insert(k.to_string(), json!({"ok": o, "message": m}));

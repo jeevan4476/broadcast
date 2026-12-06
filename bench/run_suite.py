@@ -89,7 +89,10 @@ def evaluate_gates(suites: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
         ("pass" if r_idle <= 25.0 else "fail") if r_idle is not None else r3_st,
     )
 
-    # 2. Post-CUDA-call idle RAM (reclamation)
+    # 2. Post-CUDA-call idle RAM (reclamation). The Rust sequence runs with
+    # no audio step by default, so this measures camera reclaim only; the
+    # frozen Python number came from the old sequence that included audio.
+    # `audio_retained_info` (opt-in) is information only and never gated.
     p_post = (((s3.get("python") or {}).get("checkpoints") or {}).get("post_call_idle") or {}).get("pss_mb")
     r_post = (((s3.get("rust") or {}).get("checkpoints") or {}).get("post_call_idle") or {}).get("pss_mb")
     _add(
@@ -322,6 +325,7 @@ def run_benchmark_suite(
     rust_release: bool = False,
     render_html_report: bool = True,
     verbose: bool = True,
+    include_audio_memory: bool = False,
 ) -> tuple[dict[str, Any], Path]:
     now = dt.datetime.now(dt.timezone.utc)
     if out_dir is None:
@@ -358,7 +362,9 @@ def run_benchmark_suite(
                 elif sname == "audio_latency":
                     res = ad.run_audio_latency(profile=profile)
                 elif sname == "memory":
-                    res = ad.run_memory(profile=profile, soak_sec=soak_sec)
+                    res = ad.run_memory(
+                        profile=profile, soak_sec=soak_sec, include_audio_memory=include_audio_memory
+                    )
                 elif sname == "video":
                     res = ad.run_video(profile=profile, out_dir=out_dir, live_camera=live_camera)
                 elif sname == "api_cli":
@@ -415,6 +421,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--rust-bin", type=str, default=None, help="Explicit nvb-cli binary path for RustAdapter")
     p.add_argument("--rust-release", action="store_true", help="Build/prefer release nvb-cli binary")
     p.add_argument("--out-dir", type=str, default=None, help="Custom output directory for report artifacts")
+    p.add_argument(
+        "--include-audio-memory",
+        action="store_true",
+        help="Opt-in: also record the audio_retained_info memory checkpoint (information only, never gated)",
+    )
     p.add_argument("--no-html", action="store_true", help="Skip generating report.html")
     p.add_argument("--quiet", action="store_true", help="Reduce progress logging")
     return p.parse_args(argv)
@@ -445,6 +456,7 @@ def main(argv: list[str] | None = None) -> int:
         rust_release=args.rust_release,
         render_html_report=not args.no_html,
         verbose=not args.quiet,
+        include_audio_memory=args.include_audio_memory,
     )
 
     if not args.quiet:

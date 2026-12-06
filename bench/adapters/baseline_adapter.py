@@ -146,6 +146,7 @@ class BaselineAdapter(TargetAdapter):
         self,
         profile: str = "quick",
         soak_sec: int = 0,
+        include_audio_memory: bool = False,
     ) -> dict[str, Any]:
         gpu = query_nvidia_gpu()
         zero_cp = {
@@ -159,15 +160,17 @@ class BaselineAdapter(TargetAdapter):
             "process_vram_mib": 0.0,
             "gpu_pstate": gpu.get("pstate", "unavailable"),
         }
+        checkpoints = {
+            "idle_standby": dict(zero_cp),
+            "active_video_cpu": dict(zero_cp),
+            "active_video_cuda": dict(zero_cp),
+            "post_call_idle": dict(zero_cp),
+        }
+        if include_audio_memory:
+            checkpoints["audio_retained_info"] = dict(zero_cp)
         return {
             "status": "ok",
-            "checkpoints": {
-                "idle_standby": dict(zero_cp),
-                "active_audio_call": dict(zero_cp),
-                "active_video_cpu": dict(zero_cp),
-                "active_video_cuda": dict(zero_cp),
-                "post_call_idle": dict(zero_cp),
-            },
+            "checkpoints": checkpoints,
             "host_gpu_baseline": gpu,
         }
 

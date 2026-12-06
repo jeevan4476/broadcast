@@ -166,6 +166,8 @@ struct AppState {
     cache: RwLock<CachedSystemState>,
     /// `(time, noise_reduction_db)` samples for the rolling 1 s mic suppression readout.
     mic_nr_window: Mutex<std::collections::VecDeque<(Instant, f64)>>,
+    /// Whether an offline file job was observed active (for heap reclaim on finish).
+    file_job_was_active: std::sync::atomic::AtomicBool,
 }
 
 impl AppState {
@@ -207,6 +209,7 @@ impl AppState {
             files: FileProcessor::new(),
             cache: RwLock::new(CachedSystemState::default()),
             mic_nr_window: Mutex::new(std::collections::VecDeque::new()),
+            file_job_was_active: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -391,19 +394,58 @@ impl AppState {
         }
     }
 
+    /// Trim the heap once when an offline file job transitions active -> idle.
+    fn note_file_job_state(&self) {
+        use std::sync::atomic::Ordering;
+        if self.files.get_state().active {
+            self.file_job_was_active.store(true, Ordering::Relaxed);
+        } else if self.file_job_was_active.swap(false, Ordering::Relaxed) {
+            camera::reclaim_heap();
+        }
+    }
+
     fn check_auth(&self, headers: &HeaderMap, query: &HashMap<String, String>) -> bool {
         if self.auth_token.is_empty() {
             return true;
         }
         if let Some(val) = headers.get(AUTH_HEADER).and_then(|v| v.to_str().ok()) {
-            if val == self.auth_token {
+            if constant_time_eq(val, &self.auth_token) {
                 return true;
             }
         }
         query
             .get(AUTH_QUERY_PARAM)
-            .is_some_and(|v| v == &self.auth_token)
+            .is_some_and(|v| constant_time_eq(v, &self.auth_token))
     }
+}
+
+/// Constant-time byte equality for token comparison (length difference is
+/// folded into the accumulator; the loop count depends only on max length).
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut diff: usize = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+/// Write `contents` to `path` created with mode 0600 (used for daemon.json,
+/// which contains the auth token). Any stale tmp file is removed first so
+/// its permissions can never widen the new file.
+fn write_private_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = fs::remove_file(path);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(contents.as_bytes())
 }
 
 fn unauthorized() -> Response {
@@ -477,6 +519,7 @@ async fn get_files_state(
     if !st.check_auth(&headers, &q) {
         return unauthorized();
     }
+    st.note_file_job_state();
     Json(st.files.get_state()).into_response()
 }
 
@@ -506,6 +549,7 @@ async fn post_files_start(
     let (ok, msg) = st
         .files
         .start_job(cfg, input_path, output_path, apply_audio, apply_video);
+    st.note_file_job_state();
     Json(json!({"ok": ok, "message": msg, "state": st.files.get_state()})).into_response()
 }
 
@@ -518,6 +562,7 @@ async fn post_files_cancel(
         return unauthorized();
     }
     st.files.cancel();
+    st.note_file_job_state();
     Json(json!({"ok": true, "state": st.files.get_state()})).into_response()
 }
 
@@ -852,6 +897,7 @@ async fn post_camera_stop(
     if let Ok(mut cam) = st.camera.lock() {
         cam.stop(&cfg);
     }
+    camera::reclaim_heap();
     Json(json!({"ok": true, "message": "Stopped camera", "telemetry": st.telemetry()}))
         .into_response()
 }
@@ -866,7 +912,18 @@ async fn post_camera_config(
         return unauthorized();
     }
     let cfg_clone = {
-        let mut cfg = st.config.write().unwrap();
+        let mut cfg = match st.config.write() {
+            Ok(g) => g,
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: "config lock poisoned".to_string(),
+                    }),
+                )
+                    .into_response();
+            }
+        };
         if let Some(v) = body.get("device").and_then(Value::as_str) {
             cfg.camera.device = v.to_string();
         }
@@ -1143,6 +1200,7 @@ fn main() {
             if let Ok(mut cam) = monitor_state.camera.lock() {
                 cam.tick(&cfg);
             }
+            monitor_state.note_file_job_state();
         });
 
         let bind_addr: SocketAddr = format!("{}:{}", args.host, args.port)
@@ -1166,7 +1224,7 @@ fn main() {
                 "pid": std::process::id(),
                 "engine": "rust",
             });
-            if fs::write(&tmp, format!("{payload}\n")).is_ok() {
+            if write_private_file(&tmp, &format!("{payload}\n")).is_ok() {
                 let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
                 let _ = fs::rename(&tmp, &p);
             }
@@ -1363,6 +1421,50 @@ mod tests {
 
         server.abort();
         let _ = fs::remove_file(&cfg_path);
+    }
+
+    #[test]
+    fn constant_time_eq_matches_only_identical_strings() {
+        assert!(constant_time_eq("s3cret-token", "s3cret-token"));
+        assert!(!constant_time_eq("s3cret-token", "s3cret-tokem"));
+        assert!(!constant_time_eq("s3cret-token", "s3cret"));
+        assert!(!constant_time_eq("s3cret", "s3cret-token"));
+        assert!(constant_time_eq("", ""));
+        assert!(!constant_time_eq("", "a"));
+    }
+
+    #[test]
+    fn check_auth_accepts_only_the_exact_token() {
+        let cfg = std::env::temp_dir().join(format!("nvb_auth_{}.json", std::process::id()));
+        let st = AppState::new(cfg, "s3cret-token".to_string());
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTH_HEADER, "s3cret-token".parse().unwrap());
+        assert!(st.check_auth(&headers, &HashMap::new()));
+        let mut wrong = HeaderMap::new();
+        wrong.insert(AUTH_HEADER, "s3cret-tokem".parse().unwrap());
+        assert!(!st.check_auth(&wrong, &HashMap::new()));
+        let q_ok: HashMap<String, String> =
+            [(AUTH_QUERY_PARAM.to_string(), "s3cret-token".to_string())]
+                .into_iter()
+                .collect();
+        assert!(st.check_auth(&HeaderMap::new(), &q_ok));
+        let q_bad: HashMap<String, String> =
+            [(AUTH_QUERY_PARAM.to_string(), "s3cret-tokem".to_string())]
+                .into_iter()
+                .collect();
+        assert!(!st.check_auth(&HeaderMap::new(), &q_bad));
+    }
+
+    #[test]
+    fn write_private_file_creates_mode_0600_even_over_stale_file() {
+        let path = std::env::temp_dir().join(format!("nvb_priv_{}.tmp", std::process::id()));
+        fs::write(&path, "stale").unwrap();
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o644));
+        write_private_file(&path, "secret\n").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "secret\n");
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

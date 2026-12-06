@@ -189,12 +189,16 @@ def render_html(report: dict[str, Any]) -> str:
     # Chart 2: Memory Lifecycle (PSS MB across 5 states)
     py_cps = (s3.get("python") or {}).get("checkpoints", {})
     rs_cps = (s3.get("rust") or {}).get("checkpoints", {})
-    cp_keys = [k for k in ("idle_standby", "active_audio_call", "active_video_cpu", "active_video_cuda", "post_call_idle") if k in py_cps]
+    cp_keys = [
+        k
+        for k in ("idle_standby", "active_video_cpu", "active_video_cuda", "post_call_idle", "audio_retained_info")
+        if k in py_cps or k in rs_cps
+    ]
     if cp_keys:
         mem_series: list[tuple[str, str, list[float | None]]] = [
             ("Baseline (0 MB)", "#64748b", [0.0 for _ in cp_keys]),
-            ("Python PSS (MB)", "#f59e0b", [py_cps[k]["pss_mb"] for k in cp_keys]),
-            ("Python RSS (MB)", "#ef4444", [py_cps[k]["rss_mb"] for k in cp_keys]),
+            ("Python PSS (MB)", "#f59e0b", [(py_cps.get(k) or {}).get("pss_mb") for k in cp_keys]),
+            ("Python RSS (MB)", "#ef4444", [(py_cps.get(k) or {}).get("rss_mb") for k in cp_keys]),
         ]
         if rs_cps:
             mem_series.append(("Rust PSS (MB)", "#76b900", [rs_cps.get(k, {}).get("pss_mb") for k in cp_keys]))

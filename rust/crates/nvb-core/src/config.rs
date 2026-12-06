@@ -1115,6 +1115,47 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_or_partial_config_falls_back_safely() {
+        let dir = std::env::temp_dir().join(format!("nvb-core-corrupt-{}", std::process::id()));
+        let path = dir.join("config.json");
+        fs::create_dir_all(&dir).unwrap();
+
+        // Missing file -> defaults.
+        assert_eq!(
+            BroadcastConfig::load_from_path(&path),
+            BroadcastConfig::default()
+        );
+
+        // Corrupt JSON -> defaults (sanitized), never a panic/error.
+        fs::write(&path, "{not json!!").unwrap();
+        assert_eq!(
+            BroadcastConfig::load_from_path(&path),
+            BroadcastConfig::default()
+        );
+
+        // Empty file -> defaults.
+        fs::write(&path, "").unwrap();
+        assert_eq!(
+            BroadcastConfig::load_from_path(&path),
+            BroadcastConfig::default()
+        );
+
+        // Partial JSON merges onto defaults; unknown/out-of-range values sanitize.
+        fs::write(
+            &path,
+            r#"{"camera":{"width":640,"idle_timeout_sec":999},"segmentation_backend":"bogus","unknown_key":1}"#,
+        )
+        .unwrap();
+        let partial = BroadcastConfig::load_from_path(&path);
+        assert_eq!(partial.camera.width, 640);
+        assert_eq!(partial.camera.height, 720);
+        assert_eq!(partial.segmentation_backend, "auto");
+        assert_eq!(partial.camera.idle_timeout_sec, 60.0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn atomic_save_and_reload_roundtrip() {
         let dir = std::env::temp_dir().join(format!("nvb-core-test-{}", std::process::id()));
         let path = dir.join("config.json");

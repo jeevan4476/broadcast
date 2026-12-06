@@ -38,7 +38,7 @@ from bench.metrics.video_metrics import (
 from bench.adapters.python_reference_adapter import PythonReferenceAdapter
 from bench.reports.render_html import render_html
 from bench.reports.render_markdown import render_markdown
-from bench.run_suite import compute_cross_target_parity, evaluate_gates, run_benchmark_suite
+from bench.run_suite import compute_cross_target_parity, evaluate_gates, parse_args, run_benchmark_suite
 
 
 class TestAudioMetrics(unittest.TestCase):
@@ -182,6 +182,76 @@ class TestPythonReferenceAdapter(unittest.TestCase):
         fan_gate = [g for g in gates if "fan" in g["name"]][0]
         # frozen python fan gain is present, gate compares rust vs it without crashing
         self.assertIn("dB", fan_gate["python"])
+
+
+class TestMemoryGateLayout(unittest.TestCase):
+    def test_include_audio_memory_is_opt_in_only(self) -> None:
+        import inspect
+
+        from bench.adapters.rust_adapter import RustAdapter
+
+        self.assertFalse(parse_args([]).include_audio_memory)
+        self.assertTrue(parse_args(["--include-audio-memory"]).include_audio_memory)
+        sig = inspect.signature(RustAdapter.run_memory)
+        self.assertIn("include_audio_memory", sig.parameters)
+        self.assertFalse(sig.parameters["include_audio_memory"].default)
+
+    def test_post_cuda_gate_ignores_audio_retained_info(self) -> None:
+        def gate_for(post_pss: float, audio_pss: float) -> dict:
+            suites = {
+                "memory": {
+                    "rust": {
+                        "status": "ok",
+                        "checkpoints": {
+                            "idle_standby": {"pss_mb": 8.0, "process_vram_mib": 0.0},
+                            "post_call_idle": {"pss_mb": post_pss},
+                            "audio_retained_info": {"pss_mb": audio_pss},
+                        },
+                    }
+                }
+            }
+            return [g for g in evaluate_gates(suites) if "Post-CUDA" in g["name"]][0]
+
+        # High audio retention alone must not fail the camera gate.
+        self.assertEqual(gate_for(10.0, 46.2)["status"], "pass")
+        self.assertIn("10.0 MB", gate_for(10.0, 46.2)["rust"])
+        # A high post-camera idle still fails on its own merits.
+        self.assertEqual(gate_for(46.2, 46.2)["status"], "fail")
+
+    def test_renderers_use_new_checkpoint_layout(self) -> None:
+        report = {
+            "meta": {},
+            "targets": ["baseline", "python", "rust"],
+            "suites": {
+                "memory": {
+                    "baseline": {"status": "ok", "checkpoints": {}},
+                    "python": {"status": "ok", "checkpoints": {}},
+                    "rust": {
+                        "status": "ok",
+                        "checkpoints": {
+                            "idle_standby": {"pss_mb": 8.0, "rss_mb": 10.0, "process_vram_mib": 0.0},
+                            "post_call_idle": {"pss_mb": 9.0, "rss_mb": 11.0, "process_vram_mib": 0.0},
+                            "audio_retained_info": {"pss_mb": 46.2, "rss_mb": 47.0, "process_vram_mib": 0.0},
+                        },
+                    },
+                }
+            },
+            "gates": [],
+        }
+        md = render_markdown(report)
+        self.assertIn("`post_call_idle`", md)
+        self.assertIn("`audio_retained_info`", md)
+        self.assertNotIn("`active_audio_call`", md)
+
+        # Without the opt-in flag the checkpoint is absent and must render
+        # as missing data, not as the suite status (`ok`).
+        report["suites"]["memory"]["rust"]["checkpoints"].pop("audio_retained_info")
+        md_default = render_markdown(report)
+        audio_row = next(l for l in md_default.splitlines() if "`audio_retained_info`" in l)
+        self.assertIn("—", audio_row)
+        self.assertNotIn("`ok`", audio_row)
+        html_out = render_html(report)
+        self.assertIn("post call idle", html_out)
 
 
 class TestRunnerReportsAndCompare(unittest.TestCase):

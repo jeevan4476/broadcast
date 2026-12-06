@@ -39,8 +39,15 @@ class TargetAdapter(ABC):
         self,
         profile: str = "quick",
         soak_sec: int = 0,
+        include_audio_memory: bool = False,
     ) -> dict[str, Any]:
-        """Run Suite 3: Process-Tree RAM/PSS and GPU VRAM Lifecycle."""
+        """Run Suite 3: Process-Tree RAM/PSS and GPU VRAM Lifecycle.
+
+        The default sequence measures camera reclaim only (idle -> CUDA
+        camera start -> stop -> post_call_idle). ``include_audio_memory``
+        additionally records an ``audio_retained_info`` checkpoint
+        (information only, never gated).
+        """
 
     @abstractmethod
     def run_video(

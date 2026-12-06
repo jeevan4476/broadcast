@@ -51,7 +51,7 @@ Measured 2026-12-06 with the unified 7-suite harness on Linux (`--profile full -
 | `nvb-daemon` | [rust/crates/nvb-daemon/README.md](rust/crates/nvb-daemon/README.md) | `axum` HTTP/SSE daemon with cached telemetry and worker supervision |
 | `nvb-cli` | [rust/crates/nvb-cli/README.md](rust/crates/nvb-cli/README.md) | Drop-in `clap` CLI (`doctor`, `status`, `devices`, `mic`, `speaker`, `camera`, `serve`, `process-file`, `bench`) |
 | **Frozen Python reference** | [bench/reference/README.md](bench/reference/README.md) | Final Python benchmark numbers (`bench/reference/python_reference.json`), replayed by the bench harness; the Python backend is no longer shipped |
-| **Offline dev tools** | `scripts/convert_face_mesh.py`, `bench/` | Face-mesh model conversion and the Python 3 bench harness (dev only, not runtime) |
+| **Offline dev tools** | `scripts/convert_face_mesh.py`, `bench/` | Face-mesh release-asset production (maintainer-only; users get the model via `download-models`) and the Python 3 bench harness (dev only, not runtime) |
 | **Electron UI** | [ui/README.md](ui/README.md) | Broadcast 2.3.0 frameless desktop UI and system tray (Bun-only) |
 | **Benchmark Suite** | [bench/README.md](bench/README.md) | Unified 7-suite Baseline vs Python vs Rust harness & [full results](bench/RESULTS.md) |
 
@@ -84,6 +84,8 @@ For ONNX Runtime CUDA shared libraries (`libonnxruntime.so*`) and `rvm_mobilenet
 ```bash
 ./install-deps.sh --models
 ```
+
+The optional `face_landmarks_with_iris.onnx` face-mesh model (eye contact / landmark effects, with a skin-tracker fallback when absent) is downloaded and SHA-256-verified by the same `download-models` flow; the release asset itself is produced by maintainers with `scripts/convert_face_mesh.py`.
 
 ### 3. Electron desktop UI dependencies (Bun only)
 

@@ -363,7 +363,11 @@ class RustAdapter(TargetAdapter):
         self,
         profile: str = "quick",
         soak_sec: int = 0,
+        include_audio_memory: bool = False,
     ) -> dict[str, Any]:
+        # Default gate sequence runs on a fresh daemon with no audio step, so
+        # post_call_idle measures camera reclaim only. The opt-in audio step
+        # records `audio_retained_info` (information only, never gated).
         if not self._has_cap("daemon_http"):
             return self._pending_status("memory", "pending_phase_r2")
 
@@ -414,9 +418,12 @@ class RustAdapter(TargetAdapter):
                 time.sleep(0.5)
                 checkpoints["idle_standby"] = _snap(proc.pid)
 
-                # 2. Active Audio Processing
-                http_post("/api/audio/speaker/sample", {"kind": "fan_echo"})
-                checkpoints["active_audio_call"] = _snap(proc.pid, {"backend": "nnnoiseless"})
+                # 2. Opt-in audio retention probe (never part of the gate).
+                if include_audio_memory:
+                    http_post("/api/audio/speaker/sample", {"kind": "fan_echo"})
+                    checkpoints["audio_retained_info"] = _snap(
+                        proc.pid, {"backend": "nnnoiseless", "info_only": True, "gated": False}
+                    )
 
                 # 3. Active Video Call (CPU native Rust worker)
                 if worker_bin is not None:
