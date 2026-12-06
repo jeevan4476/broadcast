@@ -8,6 +8,16 @@ Single shared harness comparing three targets on identical workloads:
 
 All runs execute in isolated temporary directories on ephemeral ports so an active `nv-broadcast.service` is never disturbed.
 
+## Dependencies
+
+The harness's third-party Python imports (`numpy`, `Pillow`) are pinned (with lower bounds) in [`requirements.txt`](requirements.txt). Install them with:
+
+```bash
+python3 -m pip install -r bench/requirements.txt
+```
+
+CI and the release workflow install this file before running the Python tests / bench suites; a clean venv with only this file installed is sufficient.
+
 ## Quick Start
 
 ```bash

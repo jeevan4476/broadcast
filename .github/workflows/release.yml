@@ -24,12 +24,15 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+
+      - name: Install bench harness dependencies
+        run: python3 -m pip install -r bench/requirements.txt
 
       - name: Install ffmpeg (Python here runs only the bench harness tests)
         run: |
@@ -56,7 +59,7 @@ jobs:
           python3 -m unittest discover -s tests -p 'test_*.py' -v
           bun test ./tests/*.test.js
           bash -n nv-broadcast install-deps.sh scripts/e2e_camera.sh
-          shellcheck nv-broadcast install-deps.sh
+          shellcheck nv-broadcast install-deps.sh scripts/e2e_camera.sh
           (cd rust && cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings)
 
       - name: Build release Rust binaries
@@ -75,7 +78,7 @@ jobs:
           mkdir -p "${STAGE}/rust/target/release"
           cp -a nv-broadcast install-deps.sh README.md LICENSE "${STAGE}/" 2>/dev/null || cp -a nv-broadcast install-deps.sh README.md "${STAGE}/"
           mkdir -p "${STAGE}/ui"
-          cp -a ui/index.html ui/main.js ui/daemon.js ui/preload.js ui/renderer.js ui/report.js ui/styles.css ui/tray.js ui/package.json ui/bun.lock ui/.npmrc "${STAGE}/ui/" 2>/dev/null || cp -a ui/*.js ui/*.html ui/*.css ui/package.json ui/bun.lock ui/.npmrc "${STAGE}/ui/"
+          cp -a ui/index.html ui/main.js ui/daemon.js ui/preload.js ui/renderer.js ui/report.js ui/reconnect.js ui/smoke.js ui/styles.css ui/tray.js ui/package.json ui/bun.lock ui/.npmrc "${STAGE}/ui/" 2>/dev/null || cp -a ui/*.js ui/*.html ui/*.css ui/package.json ui/bun.lock ui/.npmrc "${STAGE}/ui/"
           cp -a rust/target/release/nvb-cli rust/target/release/nvb-daemon rust/target/release/nvb-camera-worker "${STAGE}/rust/target/release/"
           strip "${STAGE}/rust/target/release/"nvb-* || true
           tar -C dist -czf "dist/nv-broadcast-${VERSION}-linux-x86_64.tar.gz" "nv-broadcast-${VERSION}-linux-x86_64"
@@ -83,7 +86,7 @@ jobs:
           ls -lh dist/
 
       - name: Upload release package artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nv-broadcast-release-linux-x86_64
           path: |
@@ -93,7 +96,7 @@ jobs:
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           files: |

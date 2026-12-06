@@ -35,7 +35,7 @@ const DAEMON_NOT_FOUND_MESSAGE =
   "nvb-daemon not found. Build the Rust daemon with `cargo build --release` in the `rust/` directory, or set NVB_DAEMON_BIN to its path.";
 
 function daemonArgs(env = process.env) {
-  const args = ["--host", "127.0.0.1", "--port", "0"];
+  const args = ["--host", "127.0.0.1", "--port", "0", "--daemon-file"];
   const configPath = env && env.NVB_CONFIG_PATH;
   if (configPath) args.push("--config", configPath);
   return args;

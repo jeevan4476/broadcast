@@ -69,7 +69,7 @@ mod tests {
             let _ = axum::serve(l, app).await;
         });
         let mut s = TcpStream::connect(addr).await.unwrap();
-        s.write_all(b"POST /api/models/download HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        s.write_all(b"POST /api/models/download HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
         let mut resp = String::new();

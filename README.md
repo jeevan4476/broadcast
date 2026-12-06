@@ -117,6 +117,8 @@ systemctl --user daemon-reload
 systemctl --user enable --now nv-broadcast.service
 ```
 
+Only one daemon runs per user session: `nvb-daemon` takes an exclusive lock on `$XDG_RUNTIME_DIR/nv-broadcast/daemon.lock` (falling back to the `daemon.json` directory) and a second instance exits with status 75, printing the running daemon's URL. The unit sets `RestartPreventExitStatus=75` so `Restart=on-failure` does not loop. Temp daemons with their own `XDG_RUNTIME_DIR` (bench, e2e) are separate sessions for locking purposes.
+
 ### 6. CLI & Offline Screen-Recording Usage
 
 ```bash

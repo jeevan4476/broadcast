@@ -470,6 +470,23 @@ describe("createTrayController with live mock HTTP backend", () => {
   });
 });
 
+describe("daemonArgs", () => {
+  const { daemonArgs } = require("../ui/daemon");
+
+  test("spawned daemon is discoverable via --daemon-file", () => {
+    const args = daemonArgs({});
+    expect(args).toContain("--daemon-file");
+    expect(args).toContain("--host");
+    expect(args).toContain("127.0.0.1");
+  });
+
+  test("NVB_CONFIG_PATH is still forwarded", () => {
+    const args = daemonArgs({ NVB_CONFIG_PATH: "/tmp/cfg.json" });
+    expect(args).toContain("--config");
+    expect(args).toContain("/tmp/cfg.json");
+  });
+});
+
 describe("resolveDaemonBin", () => {
   const { resolveDaemonBin } = require("../ui/daemon");
 

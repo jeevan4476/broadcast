@@ -57,23 +57,49 @@ pub async fn get_stream_mjpeg(
         return unauthorized();
     }
     let mut rx = st.preview.subscribe();
+    let mut shutdown_rx = st.shutdown_receiver();
     let (tx, out) = mpsc::channel::<Result<Bytes, Infallible>>(2);
     tokio::spawn(async move {
         loop {
+            if *shutdown_rx.borrow() {
+                return;
+            }
             let current = rx.borrow_and_update().clone();
             let jpeg = current.unwrap_or_else(|| Arc::clone(standby_slate()));
-            if tx.send(Ok(part(&jpeg))).await.is_err() {
-                return; // client disconnected
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        return;
+                    }
+                    continue;
+                }
+                sent = tx.send(Ok(part(&jpeg))) => {
+                    if sent.is_err() {
+                        return; // client disconnected
+                    }
+                }
             }
             // Wait for the next frame; on each 1 s timeout detect a gone client. In standby
             // the timeout also re-sends the slate (loop top).
             loop {
-                match tokio::time::timeout(SLATE_INTERVAL, rx.changed()).await {
-                    Ok(Err(_)) => return,
-                    Ok(Ok(())) => break,
-                    Err(_) if tx.is_closed() => return,
-                    Err(_) if rx.borrow().is_none() => break,
-                    Err(_) => {}
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            return;
+                        }
+                    }
+                    waited = tokio::time::timeout(SLATE_INTERVAL, rx.changed()) => {
+                        match waited {
+                            Ok(Err(_)) => return,
+                            Ok(Ok(())) => break,
+                            Err(_) if tx.is_closed() => return,
+                            Err(_) if rx.borrow().is_none() => break,
+                            Err(_) => {}
+                        }
+                    }
                 }
             }
         }
@@ -258,7 +284,7 @@ mod tests {
 
     async fn post_snapshot_req(addr: std::net::SocketAddr) -> String {
         let mut s = TcpStream::connect(addr).await.unwrap();
-        s.write_all(b"POST /api/camera/snapshot?token=tok HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        s.write_all(b"POST /api/camera/snapshot?token=tok HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
         let mut resp = String::new();
@@ -291,7 +317,7 @@ mod tests {
 
         // Unauthorized without token.
         let mut s = TcpStream::connect(addr).await.unwrap();
-        s.write_all(b"POST /api/camera/snapshot HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        s.write_all(b"POST /api/camera/snapshot HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
         let mut resp = String::new();
@@ -345,7 +371,7 @@ mod tests {
         // Unauthorized without token.
         let mut s = TcpStream::connect(addr).await.unwrap();
         s.write_all(
-            b"GET /api/camera/stream.mjpeg HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            b"GET /api/camera/stream.mjpeg HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
         )
         .await
         .unwrap();
@@ -357,7 +383,7 @@ mod tests {
         st.preview
             .send_replace(Some(Arc::new(b"\xff\xd8FAKE\xff\xd9".to_vec())));
         let mut s = TcpStream::connect(addr).await.unwrap();
-        s.write_all(b"GET /api/camera/stream.mjpeg?token=tok HTTP/1.1\r\nHost: x\r\n\r\n")
+        s.write_all(b"GET /api/camera/stream.mjpeg?token=tok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             .await
             .unwrap();
         let got = read_until(&mut s, b"\xff\xd9\r\n").await;
@@ -375,7 +401,7 @@ mod tests {
     async fn mjpeg_stream_serves_standby_slate_when_camera_off() {
         let (addr, _st) = serve("tok").await;
         let mut s = TcpStream::connect(addr).await.unwrap();
-        s.write_all(b"GET /api/camera/stream.mjpeg?token=tok HTTP/1.1\r\nHost: x\r\n\r\n")
+        s.write_all(b"GET /api/camera/stream.mjpeg?token=tok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             .await
             .unwrap();
         let got = read_until(&mut s, b"\xff\xd8").await;
@@ -388,7 +414,7 @@ mod tests {
         st.preview
             .send_replace(Some(Arc::new(b"\xff\xd8LIVE\xff\xd9".to_vec())));
         let mut s = TcpStream::connect(addr).await.unwrap();
-        s.write_all(b"GET /api/camera/stream.mjpeg?token=tok HTTP/1.1\r\nHost: x\r\n\r\n")
+        s.write_all(b"GET /api/camera/stream.mjpeg?token=tok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             .await
             .unwrap();
         let first = read_until(&mut s, b"LIVE\xff\xd9\r\n").await;
@@ -417,18 +443,18 @@ mod tests {
         let (addr, _st) = serve("tok").await;
         let r = raw(
             addr,
-            "GET /api/camera/v4l2 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".into(),
+            "GET /api/camera/v4l2 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".into(),
         )
         .await;
         assert!(r.starts_with("HTTP/1.1 401"), "{r}");
-        let r = raw(addr, "POST /api/camera/v4l2 HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into()).await;
+        let r = raw(addr, "POST /api/camera/v4l2 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".into()).await;
         assert!(r.starts_with("HTTP/1.1 401"), "{r}");
     }
 
     #[tokio::test]
     async fn v4l2_get_missing_device_returns_empty_controls() {
         let (addr, _st) = serve("tok").await;
-        let r = raw(addr, "GET /api/camera/v4l2?token=tok&device=/dev/nvb-nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".into()).await;
+        let r = raw(addr, "GET /api/camera/v4l2?token=tok&device=/dev/nvb-nope HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".into()).await;
         let v = json_body(&r);
         assert_eq!(v["device"], "/dev/nvb-nope");
         assert_eq!(v["controls"], json!([]));
@@ -438,7 +464,7 @@ mod tests {
     async fn v4l2_post_failure_reports_message_and_does_not_persist() {
         let (addr, st) = serve("tok").await;
         let body = r#"{"device":"/dev/nvb-nope","control":"brightness","value":"7"}"#;
-        let r = raw(addr, format!("POST /api/camera/v4l2?token=tok HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())).await;
+        let r = raw(addr, format!("POST /api/camera/v4l2?token=tok HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())).await;
         let v = json_body(&r);
         assert_eq!(v["ok"], false);
         assert!(

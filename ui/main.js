@@ -8,10 +8,51 @@ const path = require("path");
 const fs = require("fs");
 const { loadUiPrefs, saveUiPrefs, parseCliArgs, createTrayController } = require("./tray");
 const { resolveDaemonBin, daemonArgs, DAEMON_NOT_FOUND_MESSAGE } = require("./daemon");
+const {
+  parseSmokeMode,
+  formatSmokeOk,
+  formatSmokeFail,
+  formatSmokeOrigin,
+  formatReconnectOk,
+} = require("./smoke");
+
+let smokeMode = null;
+try {
+  smokeMode = parseSmokeMode(process.env.NVB_UI_SMOKE);
+} catch (err) {
+  console.log(formatSmokeFail(err));
+  process.exit(1);
+}
+let smokeLoaded = false;
+let smokeRendererReady = false;
+let smokeOrigin = "";
+let smokeDone = false;
+let smokeTimer = null;
+
+function maybeSmokeOk() {
+  if (smokeMode !== "smoke" || smokeDone || !smokeLoaded || !smokeRendererReady) return;
+  smokeDone = true;
+  if (smokeTimer) clearTimeout(smokeTimer);
+  console.log(formatSmokeOk(backendInfo.url));
+  if (smokeOrigin) console.log(formatSmokeOrigin(smokeOrigin));
+  isQuitting = true;
+  app.quit();
+}
+
+function smokeFail(reason) {
+  if (smokeDone) return;
+  smokeDone = true;
+  if (smokeTimer) clearTimeout(smokeTimer);
+  console.log(formatSmokeFail(reason));
+  process.exitCode = 1;
+  isQuitting = true;
+  app.quit();
+}
 
 const NVB_ROOT = path.resolve(__dirname, "..");
 let mainWin = null;
 let backendProc = null;
+let backendChildExited = false;
 let attachedToDaemon = false;
 let backendInfo = { url: "", token: "" };
 let initialTab = "mic";
@@ -45,7 +86,9 @@ function startBackend() {
     delete env.PYTHONPATH;
     delete env.PYTHONUNBUFFERED;
 
-    backendProc = spawn(daemonBin, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    const proc = spawn(daemonBin, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    backendProc = proc;
+    backendChildExited = false;
     let stdoutBuf = "";
     let stderrBuf = "";
     let resolved = false;
@@ -57,7 +100,7 @@ function startBackend() {
       }
     }, 15000);
 
-    backendProc.stdout.on("data", (chunk) => {
+    proc.stdout.on("data", (chunk) => {
       stdoutBuf += chunk.toString("utf8");
       const nl = stdoutBuf.indexOf("\n");
       if (nl !== -1 && !resolved) {
@@ -72,50 +115,92 @@ function startBackend() {
       }
     });
 
-    backendProc.stderr.on("data", (chunk) => {
+    proc.stderr.on("data", (chunk) => {
       stderrBuf += chunk.toString("utf8");
     });
 
-    backendProc.on("exit", (code) => {
+    proc.on("exit", (code) => {
+      backendChildExited = true;
+      if (backendProc === proc) backendProc = null;
       if (!resolved) {
         resolved = true;
         clearTimeout(timer);
-        reject(new Error(`Backend exited early (${code}): ${stderrBuf}`));
+        const err = new Error(`Backend exited early (${code}): ${stderrBuf}`);
+        err.exitCode = code;
+        reject(err);
       }
     });
   });
 }
 
-function tryAttachExistingDaemon() {
+function daemonHealth(info) {
   return new Promise((resolve) => {
-    const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
-    const stateFile = path.join(xdg, "nv-broadcast", "daemon.json");
-    if (!fs.existsSync(stateFile)) return resolve(null);
-    let info;
-    try {
-      info = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-    } catch (_) {
-      return resolve(null);
-    }
-    if (!info || !info.url || !info.token) return resolve(null);
+    if (!info || !info.url || !info.token) return resolve(false);
     const req = http.get(
       `${info.url}/api/health`,
       { headers: { "X-NVB-Token": info.token }, timeout: 1200 },
       (res) => {
         res.resume();
-        if (res.statusCode === 200) {
-          resolve({ url: info.url, token: info.token });
-        } else {
-          resolve(null);
-        }
+        resolve(res.statusCode === 200);
       }
     );
-    req.on("error", () => resolve(null));
+    req.on("error", () => resolve(false));
     req.on("timeout", () => {
       req.destroy();
-      resolve(null);
+      resolve(false);
     });
   });
+}
+
+async function tryAttachExistingDaemon() {
+  const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+  const stateFile = path.join(xdg, "nv-broadcast", "daemon.json");
+  if (!fs.existsSync(stateFile)) return null;
+  let info;
+  try {
+    info = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  } catch (_) {
+    return null;
+  }
+  if (!info || !info.url || !info.token) return null;
+  const healthy = await daemonHealth(info);
+  return healthy ? { url: info.url, token: info.token } : null;
+}
+
+async function reconnectDaemon() {
+  if (attachedToDaemon) {
+    const existing = await tryAttachExistingDaemon();
+    if (existing) {
+      backendInfo = existing;
+      return { ...existing };
+    }
+    return null;
+  }
+  if (backendProc && !backendChildExited) {
+    if (await daemonHealth(backendInfo)) {
+      return { ...backendInfo };
+    }
+    try {
+      backendProc.kill("SIGTERM");
+    } catch (_) {
+      // ignore
+    }
+    backendProc = null;
+    backendChildExited = true;
+  }
+  try {
+    const info = await startBackend();
+    return { ...info };
+  } catch (_) {
+    const existing = await tryAttachExistingDaemon();
+    if (existing) {
+      backendInfo = existing;
+      attachedToDaemon = true;
+      backendProc = null;
+      return { ...existing };
+    }
+    return null;
+  }
 }
 
 function stopBackend() {
@@ -167,15 +252,26 @@ function createWindow({ show = true } = {}) {
     minHeight: 640,
     backgroundColor: "#191919",
     frame: false,
+    roundedCorners: false,
     show: Boolean(show),
     title: "NVIDIA Broadcast",
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
-      sandbox: false,
+      sandbox: true,
     },
   });
+
+  if (smokeMode === "smoke") {
+    mainWin.webContents.on("did-finish-load", () => {
+      smokeLoaded = true;
+      maybeSmokeOk();
+    });
+    mainWin.webContents.on("did-fail-load", (_ev, _code, desc) => {
+      smokeFail(new Error(`did-fail-load: ${desc || "unknown"}`));
+    });
+  }
 
   mainWin.loadFile(path.join(__dirname, "index.html"));
   mainWin.on("close", (e) => {
@@ -199,7 +295,34 @@ ipcMain.handle("nvb:get-bootstrap", () => ({
   url: backendInfo.url,
   token: backendInfo.token,
   initialTab,
+  smoke: smokeMode,
 }));
+
+ipcMain.handle("nvb:smoke-ready", (_ev, info) => {
+  smokeRendererReady = true;
+  smokeOrigin = info && info.origin ? String(info.origin) : "";
+  maybeSmokeOk();
+  return true;
+});
+
+ipcMain.handle("nvb:reconnect-daemon", async () => {
+  try {
+    return await reconnectDaemon();
+  } catch (_) {
+    return null;
+  }
+});
+
+ipcMain.handle("nvb:smoke-reconnected", (_ev, info) => {
+  if (smokeMode === "reconnect" && !smokeDone) {
+    smokeDone = true;
+    if (smokeTimer) clearTimeout(smokeTimer);
+    console.log(formatReconnectOk(info && info.url ? info.url : backendInfo.url));
+    isQuitting = true;
+    app.quit();
+  }
+  return true;
+});
 
 ipcMain.handle("nvb:window-control", (_ev, action) => {
   if (!mainWin || mainWin.isDestroyed()) return false;
@@ -259,8 +382,8 @@ ipcMain.handle("nvb:reveal-path", (_ev, targetPath) => {
   return false;
 });
 
-ipcMain.handle("nvb:copy-text", (_ev, text) => {
-  clipboard.writeText(String(text || ""));
+ipcMain.handle("nvb:copy-text", async (_ev, text) => {
+  await clipboard.writeText(String(text || ""));
   return true;
 });
 
@@ -283,7 +406,19 @@ if (gotSingleInstanceLock) {
         backendInfo = existing;
         attachedToDaemon = true;
       } else {
-        await startBackend();
+        try {
+          await startBackend();
+        } catch (err) {
+          if (err && err.exitCode === 75) {
+            const attached = await tryAttachExistingDaemon();
+            if (!attached) throw err;
+            backendInfo = attached;
+            attachedToDaemon = true;
+            backendProc = null;
+          } else {
+            throw err;
+          }
+        }
       }
 
       trayController = createTrayController({
@@ -308,7 +443,22 @@ if (gotSingleInstanceLock) {
       const startHidden = Boolean((startMinimizedFlag || uiPrefs.startMinimized) && trayReady);
       createWindow({ show: !startHidden });
       trayController.rebuildMenu();
+      if (smokeMode === "smoke") {
+        smokeTimer = setTimeout(
+          () => smokeFail(new Error("timeout waiting for renderer boot and /api/state")),
+          30000
+        );
+      } else if (smokeMode === "reconnect") {
+        smokeTimer = setTimeout(
+          () => smokeFail(new Error("timeout waiting for daemon reconnect")),
+          90000
+        );
+      }
     } catch (err) {
+      if (smokeMode) {
+        smokeFail(err);
+        return;
+      }
       console.error("Failed to start NVIDIA Broadcast backend:", err);
       try {
         dialog.showErrorBox("NVIDIA Broadcast backend not found", String(err && err.message ? err.message : err));

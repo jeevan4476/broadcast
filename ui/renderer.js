@@ -10,6 +10,9 @@
   let lastCompletedOutput = "";
   let lastDeviceSig = "";
   let streamSeq = 0;
+  let eventSource = null;
+  let reconnectLoop = null;
+  let smokeMode = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -21,23 +24,95 @@
     showToast._t = setTimeout(() => el.classList.remove("show"), 3000);
   }
 
+  function setReconnectBanner(visible) {
+    const el = $("reconnect-banner");
+    if (!el) return;
+    el.style.display = visible ? "flex" : "none";
+    el.textContent = "Reconnecting…";
+  }
+
+  function noteApiFailure(err) {
+    const reconnect = window.NvbReconnect;
+    if (!reconnect || !reconnect.shouldReconnect(err)) return;
+    startReconnect();
+  }
+
   async function apiGet(path) {
-    const res = await fetch(`${API_URL}${path}`, {
-      headers: { "X-NVB-Token": API_TOKEN },
-    });
+    let res;
+    try {
+      res = await fetch(`${API_URL}${path}`, {
+        headers: { "X-NVB-Token": API_TOKEN },
+      });
+    } catch (err) {
+      noteApiFailure(err);
+      throw err;
+    }
+    if (res.status === 401) noteApiFailure({ status: 401 });
     return res.json();
   }
 
   async function apiPost(path, body = {}) {
-    const res = await fetch(`${API_URL}${path}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-NVB-Token": API_TOKEN,
-      },
-      body: JSON.stringify(body),
-    });
+    let res;
+    try {
+      res = await fetch(`${API_URL}${path}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-NVB-Token": API_TOKEN,
+        },
+        body: JSON.stringify(body),
+      });
+    } catch (err) {
+      noteApiFailure(err);
+      throw err;
+    }
+    if (res.status === 401) noteApiFailure({ status: 401 });
     return res.json();
+  }
+
+  function applyReconnectedState(fresh) {
+    appState = fresh;
+    populateDevices();
+    syncAllEffectCards();
+    const img = $("camera-stream-img");
+    if (img) {
+      delete img.dataset.live;
+      img.removeAttribute("src");
+    }
+    syncCameraPreview(Boolean(fresh.config?.camera?.running));
+    connectEvents();
+  }
+
+  function startReconnect() {
+    const reconnect = window.NvbReconnect;
+    if (!reconnect || typeof reconnect.createReconnectLoop !== "function") return null;
+    if (!reconnectLoop) {
+      reconnectLoop = reconnect.createReconnectLoop({
+        attemptReconnect: async () => {
+          const bridge = window.nvBroadcast;
+          if (!bridge || typeof bridge.reconnectDaemon !== "function") return null;
+          const info = await bridge.reconnectDaemon();
+          if (!info || !info.url || !info.token) return null;
+          API_URL = info.url;
+          API_TOKEN = info.token;
+          const fresh = await apiGet("/api/state");
+          if (!fresh || !fresh.config) throw new Error("daemon state unavailable");
+          applyReconnectedState(fresh);
+          if (smokeMode === "reconnect" && typeof bridge.smokeReconnected === "function") {
+            try {
+              await bridge.smokeReconnected({ url: API_URL, origin: window.location.origin });
+            } catch (_) {
+              // best-effort smoke signalling
+            }
+          }
+          return info;
+        },
+        onStateChange: (state) => {
+          setReconnectBanner(state === "reconnecting");
+        },
+      });
+    }
+    return reconnectLoop.start();
   }
 
   // ==================== NAVIGATION ====================
@@ -572,7 +647,25 @@
 
   // ==================== LIVE SSE TELEMETRY ====================
   function connectEvents() {
+    if (eventSource) {
+      try {
+        eventSource.close();
+      } catch (_) {
+        // ignore
+      }
+      eventSource = null;
+    }
     const es = new EventSource(`${API_URL}/api/events?token=${encodeURIComponent(API_TOKEN)}`);
+    eventSource = es;
+    es.onerror = () => {
+      if (eventSource === es) eventSource = null;
+      try {
+        es.close();
+      } catch (_) {
+        // ignore
+      }
+      startReconnect();
+    };
     es.onmessage = (ev) => {
       try {
         const t = JSON.parse(ev.data);
@@ -968,7 +1061,15 @@
     const boot = await window.nvBroadcast.getBootstrap();
     API_URL = boot.url;
     API_TOKEN = boot.token;
+    smokeMode = boot.smoke || null;
     appState = await apiGet("/api/state");
+    if (boot.smoke) {
+      try {
+        await window.nvBroadcast.smokeReady?.({ origin: window.location.origin });
+      } catch (_) {
+        // smoke signalling is best-effort outside smoke runs
+      }
+    }
 
     populateDevices();
     syncAllEffectCards();

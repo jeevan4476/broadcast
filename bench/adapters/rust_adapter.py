@@ -196,6 +196,9 @@ class RustAdapter(TargetAdapter):
             raise RuntimeError("nvb-daemon binary unavailable")
         cfg_path = tmpdir / "config.json"
         env = dict(os.environ)
+        runtime_dir = tmpdir / "runtime"
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        env["XDG_RUNTIME_DIR"] = str(runtime_dir)
         if extra_env:
             env.update(extra_env)
         t0 = time.perf_counter()

@@ -4,6 +4,9 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 const api = {
   getBootstrap: () => ipcRenderer.invoke("nvb:get-bootstrap"),
+  smokeReady: (info) => ipcRenderer.invoke("nvb:smoke-ready", info || {}),
+  smokeReconnected: (info) => ipcRenderer.invoke("nvb:smoke-reconnected", info || {}),
+  reconnectDaemon: () => ipcRenderer.invoke("nvb:reconnect-daemon"),
   windowControl: (action) => ipcRenderer.invoke("nvb:window-control", action),
   pickImage: () => ipcRenderer.invoke("nvb:pick-image"),
   pickMediaFile: () => ipcRenderer.invoke("nvb:pick-media-file"),

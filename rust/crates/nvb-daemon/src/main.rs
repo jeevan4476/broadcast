@@ -17,7 +17,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{HOST, ORIGIN};
+use axum::http::{HeaderMap, Request, StatusCode};
+use axum::middleware::{from_fn_with_state, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -37,8 +39,6 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::signal;
 use tokio::sync::watch;
-use tokio_stream::wrappers::IntervalStream;
-use tokio_stream::StreamExt;
 
 mod camera;
 mod pipewire_camera;
@@ -96,6 +96,53 @@ fn daemon_state_path() -> PathBuf {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("daemon.json")
+}
+
+const EXIT_ALREADY_RUNNING: i32 = 75;
+
+fn daemon_lock_path_for(runtime_dir: Option<PathBuf>, state_dir: &Path) -> PathBuf {
+    match runtime_dir {
+        Some(rt) => rt.join("nv-broadcast").join("daemon.lock"),
+        None => state_dir.join("daemon.lock"),
+    }
+}
+
+fn daemon_lock_path() -> PathBuf {
+    let runtime_dir = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let state_dir = daemon_state_path()
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    daemon_lock_path_for(runtime_dir, &state_dir)
+}
+
+fn acquire_daemon_lock(path: &Path) -> std::io::Result<File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(file)
+}
+
+fn running_daemon_url() -> Option<String> {
+    let raw = fs::read_to_string(daemon_state_path()).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    value.get("url")?.as_str().map(|s| s.to_string())
 }
 
 struct CachedSystemState {
@@ -168,6 +215,9 @@ struct AppState {
     mic_nr_window: Mutex<std::collections::VecDeque<(Instant, f64)>>,
     /// Whether an offline file job was observed active (for heap reclaim on finish).
     file_job_was_active: std::sync::atomic::AtomicBool,
+    bind_host: RwLock<Option<String>>,
+    bind_port: RwLock<Option<u16>>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 impl AppState {
@@ -194,6 +244,7 @@ impl AppState {
             .collect();
 
         let camera_controller = CameraController::new(preview.clone(), config_path.clone());
+        let (shutdown_tx, _) = watch::channel(false);
         Arc::new(Self {
             config: config_arc,
             config_path,
@@ -210,6 +261,9 @@ impl AppState {
             cache: RwLock::new(CachedSystemState::default()),
             mic_nr_window: Mutex::new(std::collections::VecDeque::new()),
             file_job_was_active: std::sync::atomic::AtomicBool::new(false),
+            bind_host: RwLock::new(None),
+            bind_port: RwLock::new(None),
+            shutdown_tx,
         })
     }
 
@@ -220,6 +274,19 @@ impl AppState {
             .expect("fresh AppState is uniquely owned")
             .models_dir = models_dir;
         st
+    }
+
+    fn shutdown_receiver(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    fn request_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    #[cfg(test)]
+    fn shutdown_requested(&self) -> bool {
+        *self.shutdown_tx.borrow()
     }
 
     /// Force the next cache refresh to re-read model status.
@@ -574,12 +641,31 @@ async fn get_events_sse(
     if !st.check_auth(&headers, &q) {
         return unauthorized();
     }
-    let stream =
-        IntervalStream::new(tokio::time::interval(Duration::from_millis(80))).map(move |_| {
-            let data = serde_json::to_string(&st.telemetry()).unwrap_or_else(|_| "{}".to_string());
-            Ok::<Event, Infallible>(Event::default().data(data))
-        });
-    Sse::new(stream)
+    let mut shutdown_rx = st.shutdown_receiver();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(4);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(80));
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let data =
+                        serde_json::to_string(&st.telemetry()).unwrap_or_else(|_| "{}".to_string());
+                    if tx.send(Ok(Event::default().data(data))).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx))
         .keep_alive(KeepAlive::default())
         .into_response()
 }
@@ -976,7 +1062,149 @@ async fn not_found() -> Response {
         .into_response()
 }
 
+fn parse_authority_port(s: &str) -> Option<u16> {
+    if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn split_authority(value: &str) -> Option<(String, Option<u16>)> {
+    let v = value.trim();
+    if v.is_empty()
+        || !v
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+    {
+        return None;
+    }
+    if let Some(rest) = v.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let name = format!("[{}]", &rest[..end]);
+        let after = &rest[end + 1..];
+        if after.is_empty() {
+            return Some((name, None));
+        }
+        let port = after.strip_prefix(':')?;
+        return Some((name, Some(parse_authority_port(port)?)));
+    }
+    if v.matches(':').count() > 1 {
+        return None;
+    }
+    match v.split_once(':') {
+        Some((name, port)) => Some((name.to_string(), Some(parse_authority_port(port)?))),
+        None => Some((v.to_string(), None)),
+    }
+}
+
+fn allowed_host_name(name: &str, bind_host: Option<&str>) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    if matches!(n.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1") {
+        return true;
+    }
+    if let Some(b) = bind_host {
+        let b = b.trim().to_ascii_lowercase();
+        if matches!(b.as_str(), "" | "0.0.0.0" | "::" | "[::]") {
+            return false;
+        }
+        let bracketed = if b.contains(':') && !b.starts_with('[') {
+            format!("[{b}]")
+        } else {
+            b.clone()
+        };
+        if n == b || n == bracketed {
+            return true;
+        }
+    }
+    false
+}
+
+fn authority_port_matches(port: Option<u16>, bind_port: Option<u16>) -> bool {
+    match bind_port {
+        None => true,
+        Some(bp) => match port {
+            Some(p) => p == bp,
+            None => bp == 80,
+        },
+    }
+}
+
+fn host_allowed(value: Option<&str>, bind_host: Option<&str>, bind_port: Option<u16>) -> bool {
+    let Some(v) = value else {
+        return false;
+    };
+    let Some((name, port)) = split_authority(v) else {
+        return false;
+    };
+    allowed_host_name(&name, bind_host) && authority_port_matches(port, bind_port)
+}
+
+fn origin_allowed(value: Option<&str>, bind_host: Option<&str>, bind_port: Option<u16>) -> bool {
+    let Some(v) = value else {
+        return true;
+    };
+    let lower = v.trim().to_ascii_lowercase();
+    if lower == "null" || lower == "file://" {
+        return true;
+    }
+    let Some(rest) = lower.strip_prefix("http://") else {
+        return false;
+    };
+    if rest.contains('/') {
+        return false;
+    }
+    let Some((name, port)) = split_authority(rest) else {
+        return false;
+    };
+    allowed_host_name(&name, bind_host) && authority_port_matches(port, bind_port)
+}
+
+fn forbidden_response(error: &str) -> Response {
+    (StatusCode::FORBIDDEN, Json(json!({ "error": error }))).into_response()
+}
+
+async fn check_host_origin(
+    State(state): State<Arc<AppState>>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let bind_host = state.bind_host.read().ok().and_then(|g| g.clone());
+    let bind_port = state.bind_port.read().ok().and_then(|g| *g);
+    let host = req
+        .headers()
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    if !host_allowed(host.as_deref(), bind_host.as_deref(), bind_port) {
+        return forbidden_response("forbidden host");
+    }
+    let origin = req
+        .headers()
+        .get(ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    if !origin_allowed(origin.as_deref(), bind_host.as_deref(), bind_port) {
+        return forbidden_response("forbidden origin");
+    }
+    next.run(req).await
+}
+
+#[cfg(test)]
 fn build_router(state: Arc<AppState>) -> Router {
+    build_router_bound(state, None, None)
+}
+
+fn build_router_bound(
+    state: Arc<AppState>,
+    bind_host: Option<String>,
+    bind_port: Option<u16>,
+) -> Router {
+    if let Ok(mut g) = state.bind_host.write() {
+        *g = bind_host;
+    }
+    if let Ok(mut g) = state.bind_port.write() {
+        *g = bind_port;
+    }
     Router::new()
         .route("/api/health", get(get_health))
         .route("/api/state", get(get_state))
@@ -1021,6 +1249,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/files/start", post(post_files_start))
         .route("/api/files/cancel", post(post_files_cancel))
         .fallback(not_found)
+        .layer(from_fn_with_state(Arc::clone(&state), check_host_origin))
         .with_state(state)
 }
 
@@ -1104,6 +1333,20 @@ async fn shutdown_signal() {
 
 fn main() {
     let args = parse_args();
+    let _daemon_lock = match acquire_daemon_lock(&daemon_lock_path()) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            match running_daemon_url() {
+                Some(url) => eprintln!("nv-broadcast daemon already running ({url})"),
+                None => eprintln!("nv-broadcast daemon already running"),
+            }
+            std::process::exit(EXIT_ALREADY_RUNNING);
+        }
+        Err(e) => {
+            eprintln!("nv-broadcast daemon: cannot acquire daemon lock: {e}");
+            std::process::exit(1);
+        }
+    };
     // Keep runtime lean (2 worker threads -> low idle PSS and minimal context switches)
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -1241,10 +1484,34 @@ fn main() {
 
         println!("READY {base_url} {auth_token}");
 
-        let app = build_router(Arc::clone(&state));
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown_signal())
-            .await;
+        let app = build_router_bound(
+            Arc::clone(&state),
+            Some(args.host.clone()),
+            Some(local_addr.port()),
+        );
+        let (serve_tx, mut serve_rx) = tokio::sync::oneshot::channel();
+        let serve_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let result = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    shutdown_signal().await;
+                    serve_state.request_shutdown();
+                })
+                .await;
+            let _ = serve_tx.send(result);
+        });
+        let mut shutdown_rx = state.shutdown_receiver();
+        tokio::select! {
+            _ = &mut serve_rx => {}
+            _ = shutdown_rx.changed() => {
+                match tokio::time::timeout(Duration::from_secs(3), &mut serve_rx).await {
+                    Ok(_) => {}
+                    Err(_) => {
+                        eprintln!("nv-broadcast daemon: graceful shutdown timed out after 3s; continuing teardown");
+                    }
+                }
+            }
+        }
 
         autostart_stop.store(true, std::sync::atomic::Ordering::SeqCst);
         state.files.cancel();
@@ -1465,6 +1732,201 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(fs::read_to_string(&path).unwrap(), "secret\n");
         let _ = fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn second_daemon_lock_attempt_fails_until_first_released() {
+        let dir = std::env::temp_dir().join(format!("nvb_lock_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("daemon.lock");
+        let first = acquire_daemon_lock(&lock_path).expect("first lock");
+        let second = acquire_daemon_lock(&lock_path);
+        assert!(
+            matches!(second, Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "second lock must fail non-blocking: {second:?}"
+        );
+        drop(first);
+        let third = acquire_daemon_lock(&lock_path).expect("lock after release");
+        drop(third);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_lock_path_prefers_xdg_runtime_dir_then_state_dir() {
+        let rt = PathBuf::from("/tmp/example-runtime");
+        assert_eq!(
+            daemon_lock_path_for(Some(rt.clone()), Path::new("/tmp/state")),
+            rt.join("nv-broadcast").join("daemon.lock")
+        );
+        assert_eq!(
+            daemon_lock_path_for(None, Path::new("/tmp/state")),
+            PathBuf::from("/tmp/state/daemon.lock")
+        );
+        assert_eq!(EXIT_ALREADY_RUNNING, 75);
+    }
+
+    #[test]
+    fn host_header_table() {
+        let bound: Option<&str> = Some("127.0.0.1");
+        for ok in [
+            "127.0.0.1:8080",
+            "localhost:8080",
+            "[::1]:8080",
+            "LOCALHOST:8080",
+            " 127.0.0.1:8080 ",
+        ] {
+            assert!(host_allowed(Some(ok), bound, Some(8080)), "allow {ok}");
+        }
+        for bad in [
+            "evil.example:8080",
+            "127.0.0.1:9999",
+            "127.0.0.1",
+            "localhost",
+            "127.0.0.1.evil.example:8080",
+            "",
+            "127.0.0.1:abc",
+            "127.0.0.1:8080/path",
+            "user@127.0.0.1:8080",
+            "[::1]8080",
+            "0x7f.0.0.1:8080",
+        ] {
+            assert!(!host_allowed(Some(bad), bound, Some(8080)), "deny {bad}");
+        }
+        assert!(!host_allowed(None, bound, Some(8080)));
+        // Port 80 is the only case where a portless Host is acceptable.
+        assert!(host_allowed(Some("127.0.0.1"), bound, Some(80)));
+        assert!(host_allowed(Some("127.0.0.1:80"), bound, Some(80)));
+        // Unknown bound port (test routers): loopback name, any/no port.
+        assert!(host_allowed(Some("localhost"), bound, None));
+        assert!(host_allowed(Some("localhost:1234"), bound, None));
+        assert!(!host_allowed(Some("evil.example"), bound, None));
+        // Explicit non-loopback bind adds that host.
+        assert!(host_allowed(
+            Some("192.168.1.5:8080"),
+            Some("192.168.1.5"),
+            Some(8080)
+        ));
+        assert!(!host_allowed(
+            Some("192.168.1.6:8080"),
+            Some("192.168.1.5"),
+            Some(8080)
+        ));
+        assert!(host_allowed(
+            Some("127.0.0.1:8080"),
+            Some("192.168.1.5"),
+            Some(8080)
+        ));
+    }
+
+    #[test]
+    fn origin_header_table() {
+        let bound: Option<&str> = Some("127.0.0.1");
+        assert!(origin_allowed(None, bound, Some(8080)));
+        for ok in [
+            "null",
+            "file://",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(origin_allowed(Some(ok), bound, Some(8080)), "allow {ok}");
+        }
+        for bad in [
+            "http://evil.example",
+            "http://evil.example:8080",
+            "https://127.0.0.1:8080",
+            "http://127.0.0.1:9999",
+            "http://127.0.0.1",
+            "file://evil.example",
+            "http://user@127.0.0.1:8080",
+            "http://127.0.0.1:8080/path",
+            "",
+        ] {
+            assert!(!origin_allowed(Some(bad), bound, Some(8080)), "deny {bad}");
+        }
+        assert!(origin_allowed(Some("http://127.0.0.1:9999"), bound, None));
+        assert!(origin_allowed(Some("http://localhost"), bound, None));
+        assert!(origin_allowed(
+            Some("http://192.168.1.5:8080"),
+            Some("192.168.1.5"),
+            Some(8080)
+        ));
+    }
+
+    #[tokio::test]
+    async fn rebinding_style_host_is_rejected_even_with_valid_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cfg_path = env::temp_dir().join(format!("nvb_rebind_{nonce}.json"));
+        let token = "rebind-test-token";
+        let state = AppState::new(cfg_path, token.to_string());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router_bound(state, Some("127.0.0.1".to_string()), Some(addr.port()));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        async fn raw(addr: SocketAddr, req: &str) -> String {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).await.unwrap();
+            resp
+        }
+
+        let evil = raw(
+            addr,
+            &format!(
+                "GET /api/health HTTP/1.1\r\nHost: evil.example:{}\r\nX-NVB-Token: {token}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
+        assert!(evil.starts_with("HTTP/1.1 403"), "{evil}");
+        assert!(evil.contains("forbidden host"), "{evil}");
+
+        let evil_origin = raw(
+            addr,
+            &format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nOrigin: http://evil.example\r\nX-NVB-Token: {token}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
+        assert!(evil_origin.starts_with("HTTP/1.1 403"), "{evil_origin}");
+        assert!(evil_origin.contains("forbidden origin"), "{evil_origin}");
+
+        let good = raw(
+            addr,
+            &format!(
+                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{0}\r\nOrigin: file://\r\nX-NVB-Token: {token}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
+        assert!(good.starts_with("HTTP/1.1 200"), "{good}");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn shutdown_watch_notifies_stream_receivers() {
+        let cfg = std::env::temp_dir().join(format!("nvb_shutdown_{}.json", std::process::id()));
+        let st = AppState::new(cfg, "t".into());
+        let mut rx = st.shutdown_receiver();
+        assert!(!*rx.borrow());
+        assert!(!st.shutdown_requested());
+        st.request_shutdown();
+        assert!(st.shutdown_requested());
+        rx.wait_for(|v| *v).await.expect("shutdown flag observed");
+        let mut late_rx = st.shutdown_receiver();
+        assert!(*late_rx.borrow_and_update());
     }
 
     #[test]

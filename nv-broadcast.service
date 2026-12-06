@@ -7,6 +7,7 @@ Wants=pipewire.service pipewire-pulse.service
 Type=simple
 ExecStart=%h/.local/bin/nv-broadcast serve --autostart --daemon-file
 Restart=on-failure
+RestartPreventExitStatus=75
 RestartSec=3
 
 [Install]

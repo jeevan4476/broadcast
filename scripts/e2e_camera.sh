@@ -278,8 +278,8 @@ if [[ -n "${BASE_URL}" && -n "${STREAM_PID}" ]]; then
     else
         zombie_state="gone"
     fi
-    if nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader 2>/dev/null \
-        | grep -qE "^${STREAM_PID},"; then
+    gpu_apps="$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader 2>/dev/null || true)"
+    if grep -qE "^${STREAM_PID}," <<< "${gpu_apps}"; then
         vram_state="still-present"
     else
         vram_state="absent"

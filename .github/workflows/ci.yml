@@ -14,12 +14,15 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+
+      - name: Install bench harness dependencies
+        run: python3 -m pip install -r bench/requirements.txt
 
       - name: Install ffmpeg (Python here runs only the bench harness tests)
         run: |
@@ -77,7 +80,7 @@ jobs:
       - name: Lint shell scripts
         run: |
           bash -n nv-broadcast install-deps.sh scripts/e2e_camera.sh
-          shellcheck nv-broadcast install-deps.sh
+          shellcheck nv-broadcast install-deps.sh scripts/e2e_camera.sh
 
   rust:
     name: Rust Build, Tests, Clippy and Smoke
@@ -89,7 +92,16 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install bench harness dependencies
+        working-directory: .
+        run: python3 -m pip install -r bench/requirements.txt
 
       - name: Install ffmpeg for offline file processor tests
         run: |
@@ -124,7 +136,7 @@ jobs:
           python3 bench/run_suite.py --targets baseline,python,rust --suites api_cli,reliability --profile quick --rust-release
 
       - name: Upload Linux x86_64 Rust binaries
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: nvb-linux-x86_64-${{ github.sha }}
           path: |

@@ -32,14 +32,24 @@ class TestCIWorkflow(unittest.TestCase):
         self.assertIn("runs-on: ubuntu-latest", self.workflow_text)
 
     def test_toolchain_setup_steps(self) -> None:
-        self.assertIn("uses: actions/checkout@v4", self.workflow_text)
-        self.assertIn("uses: actions/setup-python@v5", self.workflow_text)
+        self.assertIn("uses: actions/checkout@v7", self.workflow_text)
+        self.assertIn("uses: actions/setup-python@v7", self.workflow_text)
         self.assertIn('python-version: "3.12"', self.workflow_text)
-        # Python is kept only for the bench harness tests; no backend deps.
+        # Python is kept only for the bench harness tests; its deps come
+        # from bench/requirements.txt (numpy/Pillow), not an inline install.
         self.assertNotIn("pip install pillow", self.workflow_text)
-        self.assertNotIn("requirements.txt", self.workflow_text)
+        self.assertIn(
+            "python3 -m pip install -r bench/requirements.txt", self.workflow_text
+        )
         self.assertIn("uses: oven-sh/setup-bun@v2", self.workflow_text)
         self.assertIn('bun-version: "1.4.2"', self.workflow_text)
+
+    def test_bench_requirements_file(self) -> None:
+        req = REPO_ROOT / "bench" / "requirements.txt"
+        self.assertTrue(req.is_file(), f"Missing bench requirements: {req}")
+        text = req.read_text(encoding="utf-8").lower()
+        self.assertIn("numpy>=", text)
+        self.assertIn("pillow>=", text)
 
     def test_lockfile_enforcement_step(self) -> None:
         self.assertIn("package-lock.json", self.workflow_text)
@@ -69,13 +79,19 @@ class TestCIWorkflow(unittest.TestCase):
         self.assertIn("cargo test --workspace", self.workflow_text)
         self.assertIn("cargo clippy --workspace --all-targets -- -D warnings", self.workflow_text)
         self.assertIn("cargo build --release -p nvb-cli -p nvb-daemon -p nvb-camera-worker", self.workflow_text)
-        self.assertIn("actions/upload-artifact@v4", self.workflow_text)
+        self.assertIn("actions/upload-artifact@v7", self.workflow_text)
 
         self.assertTrue(RELEASE_WORKFLOW.is_file(), f"Missing CD workflow: {RELEASE_WORKFLOW}")
         rel_text = RELEASE_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn('tags:\n      - "v*"', rel_text)
         self.assertIn("workflow_dispatch:", rel_text)
-        self.assertIn("softprops/action-gh-release@v2", rel_text)
+        self.assertIn("uses: actions/checkout@v7", rel_text)
+        self.assertIn("uses: actions/setup-python@v7", rel_text)
+        self.assertIn("actions/upload-artifact@v7", rel_text)
+        self.assertIn(
+            "python3 -m pip install -r bench/requirements.txt", rel_text
+        )
+        self.assertIn("softprops/action-gh-release@v3", rel_text)
         self.assertIn("SHA256SUMS.txt", rel_text)
         self.assertNotIn("cp -a nv_broadcast", rel_text)
         self.assertNotIn("pip install pillow", rel_text)
