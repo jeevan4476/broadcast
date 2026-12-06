@@ -20,6 +20,7 @@ use ort::environment::Environment;
 use ort::ep;
 use ort::session::Session;
 use ort::value::Tensor;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -385,7 +386,7 @@ pub fn parse_ldconfig_ort(output: &str) -> Vec<PathBuf> {
 
 /// Search order: `$ORT_DYLIB_PATH` -> `<ort_dir>/lib` (provisioned by
 /// `nvb-cli download-models --runtime`) -> system (`ldconfig -p` hits, then
-/// the standard library directories). Python site-packages are NOT searched.
+/// `$LD_LIBRARY_PATH` / standard library directories passed in by the caller).
 pub fn find_onnxruntime_dylib_in(
     explicit: Option<&str>,
     ort_dir: &Path,
@@ -420,41 +421,21 @@ pub fn find_onnxruntime_dylib() -> Option<PathBuf> {
         .output()
         .map(|o| parse_ldconfig_ort(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default();
-    let sys = [
+    let mut sys: Vec<PathBuf> = Vec::new();
+    if let Ok(ld_library_path) = env::var("LD_LIBRARY_PATH") {
+        sys.extend(
+            ld_library_path
+                .split(':')
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+        );
+    }
+    sys.extend([
         PathBuf::from("/usr/lib64"),
         PathBuf::from("/usr/lib"),
         PathBuf::from("/usr/local/lib"),
-    ];
-    find_onnxruntime_dylib_in(None, &ort_dir, &ld, &sys).or_else(|| {
-        let exe = env::current_exe().ok()?;
-        let data_dir = ort_dir.parent()?;
-        legacy_python_ort_dirs(&exe, data_dir)
-            .iter()
-            .find_map(|d| lib_in_dir(d))
-    })
-}
-
-/// `onnxruntime/capi` directories of earlier Python installs, used only when nothing
-/// else provides the library, so existing setups keep GPU effects.
-fn legacy_python_ort_dirs(exe: &Path, data_dir: &Path) -> Vec<PathBuf> {
-    let mut venvs = vec![data_dir.join("venv")];
-    for dir in exe.ancestors().skip(1) {
-        venvs.push(dir.join(".venv"));
-        venvs.push(dir.join("Broadcast/.venv"));
-    }
-    let mut found = Vec::new();
-    for venv in venvs {
-        let Ok(entries) = std::fs::read_dir(venv.join("lib")) else {
-            continue;
-        };
-        for e in entries.flatten() {
-            let capi = e.path().join("site-packages/onnxruntime/capi");
-            if capi.is_dir() {
-                found.push(capi);
-            }
-        }
-    }
-    found
+    ]);
+    find_onnxruntime_dylib_in(None, &ort_dir, &ld, &sys)
 }
 
 /// Directories holding CUDA/cuDNN libraries that ship next to `dylib`.
@@ -463,7 +444,7 @@ fn cuda_library_dirs(dylib: &Path) -> Vec<PathBuf> {
     if let Some(dir) = dylib.parent() {
         // `download-models --runtime` layout: <ort>/lib and <ort>/cuda.
         dirs.extend(dir.parent().map(|p| p.join("cuda")));
-        // Wheel layout: site-packages/onnxruntime/capi and site-packages/nvidia/*/lib.
+        // Runtime-wheel layout: <root>/nvidia/*/lib next to the ORT tree.
         if let Some(nvidia) = dir.ancestors().nth(2).map(|p| p.join("nvidia")) {
             if let Ok(entries) = std::fs::read_dir(nvidia) {
                 dirs.extend(entries.flatten().map(|e| e.path().join("lib")));
@@ -474,9 +455,8 @@ fn cuda_library_dirs(dylib: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Load bundled CUDA libraries so the CUDA provider can resolve them (the equivalent of
-/// Python's `onnxruntime.preload_dlls()`). Libraries depend on each other, so retry
-/// until a pass makes no progress.
+/// Load bundled CUDA libraries so the CUDA provider can resolve them. Libraries
+/// depend on each other, so retry until a pass makes no progress.
 fn preload_cuda_libraries(dylib: &Path) {
     let mut pending: Vec<std::ffi::CString> = cuda_library_dirs(dylib)
         .iter()
@@ -644,35 +624,41 @@ impl PortraitSegmenter {
             let inv255 = 1.0_f32 / 255.0_f32;
             let scale_x = w as f32 / tw as f32;
             let scale_y = h as f32 / th as f32;
-            for ty in 0..th {
-                let sy = ((ty as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (h - 1) as f32);
-                let y0 = sy.floor() as usize;
-                let y1 = (y0 + 1).min(h - 1);
-                let fy = sy - y0 as f32;
-                let row0 = y0 * w * 3;
-                let row1 = y1 * w * 3;
-                for tx in 0..tw {
-                    let sx = ((tx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (w - 1) as f32);
-                    let x0 = sx.floor() as usize;
-                    let x1 = (x0 + 1).min(w - 1);
-                    let fx = sx - x0 as f32;
-                    let i00 = row0 + x0 * 3;
-                    let i10 = row0 + x1 * 3;
-                    let i01 = row1 + x0 * 3;
-                    let i11 = row1 + x1 * 3;
-                    let w00 = (1.0 - fx) * (1.0 - fy);
-                    let w10 = fx * (1.0 - fy);
-                    let w01 = (1.0 - fx) * fy;
-                    let w11 = fx * fy;
-                    let dst_idx = ty * tw + tx;
-                    for c in 0..3 {
-                        let val = f32::from(frame.data[i00 + c]) * w00
-                            + f32::from(frame.data[i10 + c]) * w10
-                            + f32::from(frame.data[i01 + c]) * w01
-                            + f32::from(frame.data[i11 + c]) * w11;
-                        self.input_nchw_buf[c * plane + dst_idx] = val * inv255;
-                    }
-                }
+            // Row-parallel over (plane, ty) chunks; chunk index k maps to
+            // plane = k / th, ty = k % th. Per-element math is unchanged.
+            if tw > 0 && th > 0 {
+                self.input_nchw_buf
+                    .par_chunks_mut(tw)
+                    .enumerate()
+                    .for_each(|(k, dst_row)| {
+                        let c = k / th;
+                        let ty = k % th;
+                        let sy = ((ty as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (h - 1) as f32);
+                        let y0 = sy.floor() as usize;
+                        let y1 = (y0 + 1).min(h - 1);
+                        let fy = sy - y0 as f32;
+                        let row0 = y0 * w * 3;
+                        let row1 = y1 * w * 3;
+                        for (tx, d) in dst_row.iter_mut().enumerate() {
+                            let sx = ((tx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (w - 1) as f32);
+                            let x0 = sx.floor() as usize;
+                            let x1 = (x0 + 1).min(w - 1);
+                            let fx = sx - x0 as f32;
+                            let i00 = row0 + x0 * 3;
+                            let i10 = row0 + x1 * 3;
+                            let i01 = row1 + x0 * 3;
+                            let i11 = row1 + x1 * 3;
+                            let w00 = (1.0 - fx) * (1.0 - fy);
+                            let w10 = fx * (1.0 - fy);
+                            let w01 = (1.0 - fx) * fy;
+                            let w11 = fx * fy;
+                            let val = f32::from(frame.data[i00 + c]) * w00
+                                + f32::from(frame.data[i10 + c]) * w10
+                                + f32::from(frame.data[i01 + c]) * w01
+                                + f32::from(frame.data[i11 + c]) * w11;
+                            *d = val * inv255;
+                        }
+                    });
             }
 
             let src_res = Tensor::from_array(([1usize, 3, th, tw], self.input_nchw_buf.clone()));
@@ -762,26 +748,27 @@ fn resize_f32_bilinear(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) 
     let mut dst = vec![0.0_f32; dw * dh];
     let scale_x = sw as f32 / dw as f32;
     let scale_y = sh as f32 / dh as f32;
-    for y in 0..dh {
-        let sy = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(sh - 1);
-        let fy = sy - y0 as f32;
-        let row0 = y0 * sw;
-        let row1 = y1 * sw;
-        let dst_row = y * dw;
-        for x in 0..dw {
-            let sx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
-            let x0 = sx.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let fx = sx - x0 as f32;
-            let v = src[row0 + x0] * (1.0 - fx) * (1.0 - fy)
-                + src[row0 + x1] * fx * (1.0 - fy)
-                + src[row1 + x0] * (1.0 - fx) * fy
-                + src[row1 + x1] * fx * fy;
-            dst[dst_row + x] = v.clamp(0.0, 1.0);
-        }
-    }
+    dst.par_chunks_mut(dw.max(1))
+        .enumerate()
+        .for_each(|(y, dst_row)| {
+            let sy = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let fy = sy - y0 as f32;
+            let row0 = y0 * sw;
+            let row1 = y1 * sw;
+            for (x, d) in dst_row.iter_mut().enumerate() {
+                let sx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(sw - 1);
+                let fx = sx - x0 as f32;
+                let v = src[row0 + x0] * (1.0 - fx) * (1.0 - fy)
+                    + src[row0 + x1] * fx * (1.0 - fy)
+                    + src[row1 + x0] * (1.0 - fx) * fy
+                    + src[row1 + x1] * fx * fy;
+                *d = v.clamp(0.0, 1.0);
+            }
+        });
     dst
 }
 
@@ -795,39 +782,43 @@ pub(crate) fn resize_rgb_bilinear(src: &RgbFrame, dw: usize, dh: usize) -> RgbFr
     let scale_x = sw as f32 / dw as f32;
     let scale_y = sh as f32 / dh as f32;
 
-    for y in 0..dh {
-        let sy = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(sh - 1);
-        let fy = ((sy - y0 as f32) * 256.0) as u32;
-        let ify = 256 - fy;
-        let r0 = y0 * sw * 3;
-        let r1 = y1 * sw * 3;
-        let dr = y * dw * 3;
-        for x in 0..dw {
-            let sx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
-            let x0 = sx.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let fx = ((sx - x0 as f32) * 256.0) as u32;
-            let ifx = 256 - fx;
-            let w00 = ifx * ify;
-            let w10 = fx * ify;
-            let w01 = ifx * fy;
-            let w11 = fx * fy;
-            let i00 = r0 + x0 * 3;
-            let i10 = r0 + x1 * 3;
-            let i01 = r1 + x0 * 3;
-            let i11 = r1 + x1 * 3;
-            let di = dr + x * 3;
-            for c in 0..3 {
-                let v = u32::from(src.data[i00 + c]) * w00
-                    + u32::from(src.data[i10 + c]) * w10
-                    + u32::from(src.data[i01 + c]) * w01
-                    + u32::from(src.data[i11 + c]) * w11;
-                dst.data[di + c] = ((v + 32_768) >> 16).min(255) as u8;
-            }
-        }
+    if dw == 0 || dh == 0 {
+        return dst;
     }
+    dst.data
+        .par_chunks_mut(dw * 3)
+        .enumerate()
+        .for_each(|(y, dst_row)| {
+            let sy = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let fy = ((sy - y0 as f32) * 256.0) as u32;
+            let ify = 256 - fy;
+            let r0 = y0 * sw * 3;
+            let r1 = y1 * sw * 3;
+            for (x, d) in dst_row.chunks_mut(3).enumerate() {
+                let sx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(sw - 1);
+                let fx = ((sx - x0 as f32) * 256.0) as u32;
+                let ifx = 256 - fx;
+                let w00 = ifx * ify;
+                let w10 = fx * ify;
+                let w01 = ifx * fy;
+                let w11 = fx * fy;
+                let i00 = r0 + x0 * 3;
+                let i10 = r0 + x1 * 3;
+                let i01 = r1 + x0 * 3;
+                let i11 = r1 + x1 * 3;
+                for (c, dv) in d.iter_mut().enumerate() {
+                    let v = u32::from(src.data[i00 + c]) * w00
+                        + u32::from(src.data[i10 + c]) * w10
+                        + u32::from(src.data[i01 + c]) * w01
+                        + u32::from(src.data[i11 + c]) * w11;
+                    *dv = ((v + 32_768) >> 16).min(255) as u8;
+                }
+            }
+        });
     dst
 }
 
@@ -1094,18 +1085,17 @@ impl VideoEffectsPipeline {
         } else if cfg.remove_enabled {
             if let Some(ref a) = alpha {
                 let rgb = parse_hex_color(&cfg.remove_chroma_color);
-                let n_pix = work.width * work.height;
-                for (i, &af) in a.iter().enumerate().take(n_pix) {
-                    let av = (af.clamp(0.0, 1.0) * 256.0) as u16;
-                    let inv = 256 - av;
-                    let p = i * 3;
-                    work.data[p] =
-                        ((u16::from(work.data[p]) * av + u16::from(rgb[0]) * inv) >> 8) as u8;
-                    work.data[p + 1] =
-                        ((u16::from(work.data[p + 1]) * av + u16::from(rgb[1]) * inv) >> 8) as u8;
-                    work.data[p + 2] =
-                        ((u16::from(work.data[p + 2]) * av + u16::from(rgb[2]) * inv) >> 8) as u8;
-                }
+                work.data
+                    .par_chunks_mut(3)
+                    .zip(a.par_iter())
+                    .for_each(|(pix, &af)| {
+                        let av = (af.clamp(0.0, 1.0) * 256.0) as u16;
+                        let inv = 256 - av;
+                        for c in 0..3 {
+                            pix[c] =
+                                ((u16::from(pix[c]) * av + u16::from(rgb[c]) * inv) >> 8) as u8;
+                        }
+                    });
             }
         }
 
@@ -1170,66 +1160,72 @@ impl VideoEffectsPipeline {
         let range_thresh = (26.0 + 52.0 * s) as i32;
         let mut out = src.data.clone();
 
-        for y in 1..h.saturating_sub(1) {
-            let row = y * w;
-            for x in 1..w.saturating_sub(1) {
-                let ci = (row + x) * 3;
-                let cr = i32::from(src.data[ci]);
-                let cg = i32::from(src.data[ci + 1]);
-                let cb = i32::from(src.data[ci + 2]);
-                let mut acc_r = cr * 4;
-                let mut acc_g = cg * 4;
-                let mut acc_b = cb * 4;
-                let mut w_sum = 4i32;
-
-                for dy in [-1isize, 0, 1] {
-                    let nrow = ((y as isize + dy) as usize) * w;
-                    for dx in [-1isize, 0, 1] {
-                        if dx == 0 && dy == 0 {
-                            continue;
-                        }
-                        let ni = (nrow + (x as isize + dx) as usize) * 3;
-                        let nr = i32::from(src.data[ni]);
-                        let ng = i32::from(src.data[ni + 1]);
-                        let nb = i32::from(src.data[ni + 2]);
-                        let diff = (nr - cr).abs() + (ng - cg).abs() + (nb - cb).abs();
-                        if diff < range_thresh * 3 {
-                            let wt = if dx == 0 || dy == 0 { 2 } else { 1 };
-                            acc_r += nr * wt;
-                            acc_g += ng * wt;
-                            acc_b += nb * wt;
-                            w_sum += wt;
-                        }
+        if w >= 3 && h >= 3 {
+            // Row-parallel spatial pass; each output row is independent and
+            // reads only `src`, so per-pixel math/results are unchanged.
+            out.par_chunks_mut(w * 3)
+                .enumerate()
+                .for_each(|(y, out_row)| {
+                    if y == 0 || y + 1 >= h {
+                        return;
                     }
-                }
-                out[ci] = (acc_r / w_sum) as u8;
-                out[ci + 1] = (acc_g / w_sum) as u8;
-                out[ci + 2] = (acc_b / w_sum) as u8;
-            }
+                    for x in 1..w - 1 {
+                        let ci = x * 3;
+                        let cr = i32::from(src.data[(y * w + x) * 3]);
+                        let cg = i32::from(src.data[(y * w + x) * 3 + 1]);
+                        let cb = i32::from(src.data[(y * w + x) * 3 + 2]);
+                        let mut acc_r = cr * 4;
+                        let mut acc_g = cg * 4;
+                        let mut acc_b = cb * 4;
+                        let mut w_sum = 4i32;
+                        for dy in [-1isize, 0, 1] {
+                            let nrow = ((y as isize + dy) as usize) * w;
+                            for dx in [-1isize, 0, 1] {
+                                if dx == 0 && dy == 0 {
+                                    continue;
+                                }
+                                let ni = (nrow + (x as isize + dx) as usize) * 3;
+                                let nr = i32::from(src.data[ni]);
+                                let ng = i32::from(src.data[ni + 1]);
+                                let nb = i32::from(src.data[ni + 2]);
+                                let diff = (nr - cr).abs() + (ng - cg).abs() + (nb - cb).abs();
+                                if diff < range_thresh * 3 {
+                                    let wt = if dx == 0 || dy == 0 { 2 } else { 1 };
+                                    acc_r += nr * wt;
+                                    acc_g += ng * wt;
+                                    acc_b += nb * wt;
+                                    w_sum += wt;
+                                }
+                            }
+                        }
+                        out_row[ci] = (acc_r / w_sum) as u8;
+                        out_row[ci + 1] = (acc_g / w_sum) as u8;
+                        out_row[ci + 2] = (acc_b / w_sum) as u8;
+                    }
+                });
         }
 
         // Motion-aware temporal IIR blend (zero ghosting on moving edges, deep noise cut on static pixels)
         if let Some(ref prev) = self.prev_denoise {
             if prev.len() == out.len() {
                 let base_a = (0.78 - 0.42 * s).max(0.32);
-                let n_pix = w * h;
-                for i in 0..n_pix {
-                    let p = i * 3;
-                    let diff = ((i32::from(out[p]) - i32::from(prev[p])).abs()
-                        + (i32::from(out[p + 1]) - i32::from(prev[p + 1])).abs()
-                        + (i32::from(out[p + 2]) - i32::from(prev[p + 2])).abs())
-                        as f32
-                        / 3.0;
-                    let motion = ((diff - 6.0) / 18.0).clamp(0.0, 1.0);
-                    let eff_a = base_a + (1.0 - base_a) * motion;
-                    let a_u16 = (eff_a * 256.0) as u16;
-                    let inv_u16 = 256 - a_u16;
-                    for c in 0..3 {
-                        out[p + c] = ((u16::from(out[p + c]) * a_u16
-                            + u16::from(prev[p + c]) * inv_u16)
-                            >> 8) as u8;
-                    }
-                }
+                out.par_chunks_mut(3)
+                    .zip(prev.par_chunks(3))
+                    .for_each(|(o, p)| {
+                        let diff = ((i32::from(o[0]) - i32::from(p[0])).abs()
+                            + (i32::from(o[1]) - i32::from(p[1])).abs()
+                            + (i32::from(o[2]) - i32::from(p[2])).abs())
+                            as f32
+                            / 3.0;
+                        let motion = ((diff - 6.0) / 18.0).clamp(0.0, 1.0);
+                        let eff_a = base_a + (1.0 - base_a) * motion;
+                        let a_u16 = (eff_a * 256.0) as u16;
+                        let inv_u16 = 256 - a_u16;
+                        for c in 0..3 {
+                            o[c] =
+                                ((u16::from(o[c]) * a_u16 + u16::from(p[c]) * inv_u16) >> 8) as u8;
+                        }
+                    });
             }
         }
         self.prev_denoise = Some(out.clone());
@@ -1315,18 +1311,20 @@ fn apply_virtual_key_light(
         (intensity * (20.0 - 12.0 * warmth)).round() as u32,
     ];
 
-    let n_pix = w * h;
-    for i in 0..n_pix {
-        let subj = alpha.map_or(1.0, |a| a[i]);
-        let m = (falloff[i] * (0.15 + 0.85 * subj) * 256.0) as u32;
-        let p = i * 3;
-        for c in 0..3 {
-            let scale = 256 + ((m * g_extra[c]) >> 8);
-            let lift = (m * add_u16[c]) >> 8;
-            let val = ((u32::from(img.data[p + c]) * scale) >> 8) + lift;
-            img.data[p + c] = val.min(255) as u8;
-        }
-    }
+    img.data
+        .par_chunks_mut(3)
+        .zip(falloff.par_iter())
+        .enumerate()
+        .for_each(|(i, (pix, &f))| {
+            let subj = alpha.map_or(1.0, |a| a[i]);
+            let m = (f * (0.15 + 0.85 * subj) * 256.0) as u32;
+            for c in 0..3 {
+                let scale = 256 + ((m * g_extra[c]) >> 8);
+                let lift = (m * add_u16[c]) >> 8;
+                let val = ((u32::from(pix[c]) * scale) >> 8) + lift;
+                pix[c] = val.min(255) as u8;
+            }
+        });
 }
 
 fn apply_vignette(img: &mut RgbFrame, strength: f32, cx: f32, cy: f32) {
@@ -1347,13 +1345,15 @@ fn apply_vignette(img: &mut RgbFrame, strength: f32, cx: f32, cy: f32) {
         }
     }
     let att = resize_f32_bilinear(&att_s, sw, sh, w, h);
-    for (i, &a) in att.iter().enumerate() {
-        let au = (a * 256.0) as u16;
-        let p = i * 3;
-        img.data[p] = ((u16::from(img.data[p]) * au) >> 8) as u8;
-        img.data[p + 1] = ((u16::from(img.data[p + 1]) * au) >> 8) as u8;
-        img.data[p + 2] = ((u16::from(img.data[p + 2]) * au) >> 8) as u8;
-    }
+    img.data
+        .par_chunks_mut(3)
+        .zip(att.par_iter())
+        .for_each(|(pix, &a)| {
+            let au = (a * 256.0) as u16;
+            for v in pix.iter_mut() {
+                *v = ((u16::from(*v) * au) >> 8) as u8;
+            }
+        });
 }
 
 fn render_split_frame(raw: &RgbFrame, proc: &mut RgbFrame, split_pos: f32) {
@@ -1506,19 +1506,108 @@ mod tests {
         );
     }
 
+    /// Per-stage timing at 720p. Run:
+    /// `cargo test -p nvb-video --release -- --ignored --nocapture stage_timing_720p`
+    /// (with ORT_DYLIB_PATH/LD_LIBRARY_PATH set it also times the CUDA segmenter).
     #[test]
-    fn legacy_venv_and_cuda_dirs_are_located() {
+    #[ignore]
+    fn stage_timing_720p() {
+        use std::time::Instant;
+        let frame = build_preset_background("office_blur", 1280, 720);
+        let cfg_blur = CameraEffectsConfig::from_json_value(&serde_json::json!({
+            "effects": {"background_blur": {"enabled": true, "strength": 0.75, "mode": "quality"}}
+        }));
+        let cfg_combo = CameraEffectsConfig::from_json_value(&serde_json::json!({
+            "effects": {
+                "background_blur": {"enabled": true, "strength": 0.7, "mode": "performance"},
+                "virtual_key_light": {"enabled": true, "warmth": 0.5, "intensity": 0.55},
+                "auto_frame": {"enabled": true, "zoom": 0.35}
+            }
+        }));
+        let cfg_denoise = CameraEffectsConfig::from_json_value(&serde_json::json!({
+            "effects": {"video_noise_removal": {"enabled": true, "strength": 0.65}}
+        }));
+        for backend in ["fast_portrait", "auto"] {
+            let mut pipe = VideoEffectsPipeline::new(backend);
+            println!("backend={} seg={}", backend, pipe.segmenter.backend_name);
+            for (label, cfg) in [
+                ("blur_quality", &cfg_blur),
+                ("combo", &cfg_combo),
+                ("denoise", &cfg_denoise),
+            ] {
+                for _ in 0..3 {
+                    std::hint::black_box(pipe.process_frame(&frame, cfg));
+                }
+                let t = Instant::now();
+                let n = 30;
+                for _ in 0..n {
+                    std::hint::black_box(pipe.process_frame(&frame, cfg));
+                }
+                let ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+                println!("  {label}: {ms:.2} ms ({:.1} fps)", 1000.0 / ms);
+            }
+            // Individual stages (fast_portrait segmenter is the fallback path)
+            let t = Instant::now();
+            for _ in 0..30 {
+                std::hint::black_box(pipe.segmenter.segment_alpha(&frame, None, "quality"));
+            }
+            println!(
+                "  segment_alpha: {:.2} ms",
+                t.elapsed().as_secs_f64() * 1000.0 / 30.0
+            );
+            let alpha = pipe.segmenter.segment_alpha(&frame, None, "quality");
+            let mut work = frame.clone();
+            let t = Instant::now();
+            for _ in 0..30 {
+                let mut w = work.clone();
+                crate::composite::blur_composite(&mut w, &alpha, 7);
+                std::hint::black_box(w);
+            }
+            println!(
+                "  blur_composite(incl clone): {:.2} ms",
+                t.elapsed().as_secs_f64() * 1000.0 / 30.0
+            );
+            let t = Instant::now();
+            for _ in 0..30 {
+                std::hint::black_box(pipe.apply_video_noise_removal(&frame, 0.65));
+            }
+            println!(
+                "  denoise: {:.2} ms",
+                t.elapsed().as_secs_f64() * 1000.0 / 30.0
+            );
+            let t = Instant::now();
+            for _ in 0..30 {
+                std::hint::black_box(apply_auto_frame(&frame, 0.5, 0.45, 0.35));
+            }
+            println!(
+                "  auto_frame: {:.2} ms",
+                t.elapsed().as_secs_f64() * 1000.0 / 30.0
+            );
+            let t = Instant::now();
+            for _ in 0..30 {
+                let mut w = work.clone();
+                apply_virtual_key_light(&mut w, Some(&alpha), 0.5, 0.45, 0.5, 0.55);
+                std::hint::black_box(w);
+            }
+            println!(
+                "  keylight(incl clone): {:.2} ms",
+                t.elapsed().as_secs_f64() * 1000.0 / 30.0
+            );
+            work = frame.clone();
+        }
+    }
+
+    #[test]
+    fn cuda_dirs_are_located_in_provisioned_layout() {
         let root = std::env::temp_dir().join(format!("nvb_ortfs_{}", std::process::id()));
-        let site = root.join("Broadcast/.venv/lib/python3.12/site-packages");
-        let capi = site.join("onnxruntime/capi");
-        std::fs::create_dir_all(&capi).unwrap();
-        std::fs::create_dir_all(site.join("nvidia/cu13/lib")).unwrap();
-        let exe = root.join("worktree/rust/target/release/nvb-camera-worker");
-        let dirs = legacy_python_ort_dirs(&exe, &root.join("nodata"));
-        assert!(dirs.contains(&capi), "{dirs:?}");
+        let _ = std::fs::remove_dir_all(&root);
+        let lib = root.join("ort/lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(root.join("ort/cuda")).unwrap();
+        std::fs::create_dir_all(root.join("nvidia/cu13/lib")).unwrap();
         assert_eq!(
-            cuda_library_dirs(&capi.join("libonnxruntime.so")),
-            vec![site.join("nvidia/cu13/lib")]
+            cuda_library_dirs(&lib.join("libonnxruntime.so")),
+            vec![root.join("ort/cuda"), root.join("nvidia/cu13/lib")]
         );
         let _ = std::fs::remove_dir_all(root);
     }

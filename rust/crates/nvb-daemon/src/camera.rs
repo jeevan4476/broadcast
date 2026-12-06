@@ -113,6 +113,33 @@ fn spawn_worker(bin: &Path, args: &[String], preview: Option<PreviewTx>) -> Resu
     })
 }
 
+/// Shared CUDA-runtime hint for a capture requested with a CUDA-capable
+/// backend on a GPU host with no discoverable ONNX Runtime (the worker then
+/// silently falls back to `fast_portrait`, so the hint must ride telemetry).
+fn runtime_hint_for(requested: &str, gpu_available: bool, ort_found: bool) -> Option<&'static str> {
+    if matches!(requested, "auto" | "rvm_cuda" | "onnx_cuda") {
+        nvb_core::doctor::cuda_runtime_hint(gpu_available, ort_found)
+    } else {
+        None
+    }
+}
+
+fn gpu_available() -> bool {
+    nvb_core::devices::probe_capabilities()["gpu"]["available"]
+        .as_bool()
+        .unwrap_or(false)
+}
+
+fn telemetry_error(last_error: &str, runtime_hint: &str) -> String {
+    if last_error.is_empty() {
+        runtime_hint.to_string()
+    } else if !runtime_hint.is_empty() && !last_error.contains(runtime_hint) {
+        format!("{last_error}; {runtime_hint}")
+    } else {
+        last_error.to_string()
+    }
+}
+
 /// Settings that require a new worker process when they change.
 fn capture_signature(cfg: &BroadcastConfig) -> String {
     let c = &cfg.camera;
@@ -140,6 +167,7 @@ pub struct CameraController {
     active_output: String,
     active_resolution: String,
     last_error: String,
+    runtime_hint: String,
     consumer_ticks: u32,
     idle_since: Option<Instant>,
     retry_at: Option<Instant>,
@@ -158,6 +186,7 @@ impl CameraController {
             active_output: String::new(),
             active_resolution: String::new(),
             last_error: String::new(),
+            runtime_hint: String::new(),
             consumer_ticks: 0,
             idle_since: None,
             retry_at: None,
@@ -165,6 +194,7 @@ impl CameraController {
     }
 
     fn kill_worker(&mut self) {
+        self.runtime_hint.clear();
         if let Some(w) = self.worker.take() {
             w.kill();
         }
@@ -238,7 +268,15 @@ impl CameraController {
         }
         // Only stream mode writes framed JPEGs on stdout; `hold` prints text there.
         let preview = (!preview_only && real).then(|| self.preview.clone());
-        self.worker = Some(spawn_worker(&bin, &args, preview)?);
+        let worker = spawn_worker(&bin, &args, preview)?;
+        self.runtime_hint = runtime_hint_for(
+            &cfg.segmentation_backend,
+            gpu_available(),
+            nvb_video::find_onnxruntime_dylib().is_some(),
+        )
+        .unwrap_or_default()
+        .to_string();
+        self.worker = Some(worker);
         Ok(())
     }
 
@@ -447,7 +485,7 @@ impl CameraController {
             resolution: self.active_resolution.clone(),
             segmentation_backend: segmentation,
             face_backend: face,
-            last_error: self.last_error.clone(),
+            last_error: telemetry_error(&self.last_error, &self.runtime_hint),
             on_demand: cfg.camera.on_demand,
             idle_timeout_sec: cfg.camera.idle_timeout_sec,
             on_demand_active: self.state.is_on_demand_active(),
@@ -491,6 +529,39 @@ mod tests {
         let t = cam.telemetry(&cfg);
         assert!(!t.running);
         assert_eq!(t.last_error, "webcam gone");
+    }
+
+    #[test]
+    fn runtime_hint_only_for_cuda_requests_on_gpu_without_ort() {
+        use nvb_core::doctor::CUDA_RUNTIME_HINT;
+        assert_eq!(
+            runtime_hint_for("auto", true, false),
+            Some(CUDA_RUNTIME_HINT)
+        );
+        assert_eq!(
+            runtime_hint_for("rvm_cuda", true, false),
+            Some(CUDA_RUNTIME_HINT)
+        );
+        assert_eq!(runtime_hint_for("fast_portrait", true, false), None);
+        assert_eq!(runtime_hint_for("rvm_cpu", true, false), None);
+        assert_eq!(runtime_hint_for("auto", true, true), None);
+        assert_eq!(runtime_hint_for("auto", false, false), None);
+    }
+
+    #[test]
+    fn telemetry_error_surfaces_hint_without_duplicating_it() {
+        use nvb_core::doctor::CUDA_RUNTIME_HINT;
+        assert_eq!(
+            telemetry_error("webcam gone", CUDA_RUNTIME_HINT),
+            format!("webcam gone; {CUDA_RUNTIME_HINT}")
+        );
+        assert_eq!(telemetry_error("", CUDA_RUNTIME_HINT), CUDA_RUNTIME_HINT);
+        assert_eq!(
+            telemetry_error(CUDA_RUNTIME_HINT, CUDA_RUNTIME_HINT),
+            CUDA_RUNTIME_HINT
+        );
+        assert_eq!(telemetry_error("webcam gone", ""), "webcam gone");
+        assert_eq!(telemetry_error("", ""), "");
     }
 
     #[test]

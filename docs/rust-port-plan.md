@@ -1,5 +1,18 @@
 # Broadcast Linux: Rust Port Architecture & Migration Plan
 
+> ## Status: complete (2026-12)
+>
+> The Rust port is complete and the Python backend has been removed.
+>
+> - **Phase R0** (workspace scaffold & golden contract pinning): done — oracle fixtures frozen in `rust/fixtures/` (must not be regenerated).
+> - **Phase R1** (pure-Rust core & DSP): done — `nvb-core`, `nvb-audio` DSP.
+> - **Phase R2** (always-on daemon, PipeWire audio, CLI & HTTP/SSE): done — `nvb-daemon`, `nvb-cli`; Electron UI spawns `nvb-daemon` (`ui/daemon.js`).
+> - **Phase R3** (native Rust camera worker): done — `nvb-camera-worker`, `nvb-video` (dynamic ONNX Runtime; no Python venv search).
+> - **Phase R4** (offline file processor & cutover): done — Rust-only runtime, `NVB_ENGINE=python` prints a removal notice and continues with Rust; bench harness replays the frozen Python reference (`bench/reference/python_reference.json`, captured 2026-12-06).
+> - **Phase R5** (Tauri/WebKitGTK UI): not started / optional — the Electron UI remains the desktop UI.
+>
+> The historical plan below is retained as the migration record.
+
 - **Branch:** `feat/rust-port`
 - **Worktree:** Dedicated `feat/rust-port` git worktree (isolated from live `master`)
 - **Base commit:** `1ede5a9`

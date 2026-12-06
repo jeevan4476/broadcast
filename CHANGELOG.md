@@ -4,6 +4,21 @@ All notable changes, root-cause engineering notes, and audio/video fixes for **B
 
 ---
 
+## [Unreleased] — Rust-only runtime
+
+### Removed
+- **Legacy Python backend (`nv_broadcast/`, `requirements.txt`) removed.** The runtime is now Rust-only; `NVB_ENGINE=python` prints one line ("the Python engine was removed") and continues with Rust. Python 3 is needed only for the optional bench harness (`bench/` replays the frozen final Python numbers in `bench/reference/python_reference.json`). `rust/fixtures/` are frozen golden outputs of the retired backend and must not be regenerated.
+
+### Changed
+- **Electron UI spawns `nvb-daemon`** (`ui/daemon.js`: `$NVB_DAEMON_BIN` → release → debug → PATH) instead of `python -m nv_broadcast.server`; the running-daemon attach path is unchanged.
+- **Benchmark harness replays the frozen Python reference** (`PythonReferenceAdapter`) instead of running live Python; gates compare Rust against the frozen numbers and reports label the column "Python (frozen 2026-12-06)".
+- Full-profile benchmark results refreshed in `bench/RESULTS.md` (see that file for current Rust numbers vs frozen Python, and known audio gaps).
+
+### Upgrading from the Python engine
+- **Run `nv-broadcast download-models --runtime` once to keep GPU effects.** The Rust runtime no longer discovers ONNX Runtime inside the old Python `.venv`; on a machine with an NVIDIA GPU but no provisioned CUDA runtime, segmentation silently fell back to `fast_portrait` with only a generic doctor warning. `doctor`, `status`, `start`, the camera worker, and daemon telemetry now print: `Run: nv-broadcast download-models --runtime (downloads the CUDA ONNX Runtime, ~1-2 GB)`. No auto-download is performed.
+
+---
+
 ## [0.3.0] — 5-Stage Broadcast Voice Pipeline (WebRTC AEC3 + Continuous DFN3 + Clarity EQ/AGC2)
 
 ### Added

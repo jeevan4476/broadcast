@@ -470,6 +470,42 @@ describe("createTrayController with live mock HTTP backend", () => {
   });
 });
 
+describe("resolveDaemonBin", () => {
+  const { resolveDaemonBin } = require("../ui/daemon");
+
+  function fakeExe(p) {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, "#!/bin/sh\n");
+    fs.chmodSync(p, 0o755);
+    return p;
+  }
+
+  test("prefers NVB_DAEMON_BIN, then release, then debug, then PATH", () => {
+    const root = makeTempDir();
+    const release = fakeExe(path.join(root, "rust/target/release/nvb-daemon"));
+    const debug = fakeExe(path.join(root, "rust/target/debug/nvb-daemon"));
+    const envBin = fakeExe(path.join(root, "custom-daemon"));
+    const binDir = path.join(root, "bin");
+    fakeExe(path.join(binDir, "nvb-daemon"));
+
+    expect(resolveDaemonBin({ root, env: { NVB_DAEMON_BIN: envBin, PATH: binDir } })).toBe(envBin);
+    expect(resolveDaemonBin({ root, env: { PATH: binDir } })).toBe(release);
+    fs.rmSync(release);
+    expect(resolveDaemonBin({ root, env: { PATH: binDir } })).toBe(debug);
+    fs.rmSync(debug);
+    expect(resolveDaemonBin({ root, env: { PATH: binDir } })).toBe(path.join(binDir, "nvb-daemon"));
+  });
+
+  test("ignores non-executable NVB_DAEMON_BIN and returns null when nothing found", () => {
+    const root = makeTempDir();
+    const notExe = path.join(root, "nope");
+    fs.writeFileSync(notExe, "x");
+    fs.chmodSync(notExe, 0o644);
+    expect(resolveDaemonBin({ root, env: { NVB_DAEMON_BIN: notExe, PATH: "" } })).toBeNull();
+    expect(resolveDaemonBin({ root, env: {} })).toBeNull();
+  });
+});
+
 describe("report view-models (mic compare, live meters, chips)", () => {
   const R = require("../ui/report.js");
   const res = {

@@ -7,6 +7,7 @@ const os = require("os");
 const path = require("path");
 const fs = require("fs");
 const { loadUiPrefs, saveUiPrefs, parseCliArgs, createTrayController } = require("./tray");
+const { resolveDaemonBin, daemonArgs, DAEMON_NOT_FOUND_MESSAGE } = require("./daemon");
 
 const NVB_ROOT = path.resolve(__dirname, "..");
 let mainWin = null;
@@ -32,29 +33,19 @@ if (!gotSingleInstanceLock) {
   app.quit();
 }
 
-function resolvePythonBin() {
-  if (process.env.NVB_PYTHON_BIN && fs.existsSync(process.env.NVB_PYTHON_BIN)) {
-    return process.env.NVB_PYTHON_BIN;
-  }
-  const localVenv = path.join(NVB_ROOT, ".venv", "bin", "python");
-  if (fs.existsSync(localVenv)) return localVenv;
-  return "/usr/bin/python3";
-}
-
 function startBackend() {
   return new Promise((resolve, reject) => {
-    const py = resolvePythonBin();
-    const args = ["-m", "nv_broadcast.server", "--host", "127.0.0.1", "--port", "0"];
-    if (process.env.NVB_CONFIG_PATH) {
-      args.push("--config", process.env.NVB_CONFIG_PATH);
+    const daemonBin = resolveDaemonBin({ root: NVB_ROOT });
+    if (!daemonBin) {
+      reject(new Error(DAEMON_NOT_FOUND_MESSAGE));
+      return;
     }
-    const env = {
-      ...process.env,
-      PYTHONPATH: process.env.PYTHONPATH ? `${NVB_ROOT}:${process.env.PYTHONPATH}` : NVB_ROOT,
-      PYTHONUNBUFFERED: "1",
-    };
+    const args = daemonArgs(process.env);
+    const env = { ...process.env };
+    delete env.PYTHONPATH;
+    delete env.PYTHONUNBUFFERED;
 
-    backendProc = spawn(py, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    backendProc = spawn(daemonBin, args, { env, stdio: ["ignore", "pipe", "pipe"] });
     let stdoutBuf = "";
     let stderrBuf = "";
     let resolved = false;
@@ -319,6 +310,11 @@ if (gotSingleInstanceLock) {
       trayController.rebuildMenu();
     } catch (err) {
       console.error("Failed to start NVIDIA Broadcast backend:", err);
+      try {
+        dialog.showErrorBox("NVIDIA Broadcast backend not found", String(err && err.message ? err.message : err));
+      } catch (_) {
+        // ignore dialog failures (headless)
+      }
       isQuitting = true;
       app.quit();
     }

@@ -31,11 +31,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install system and Python test dependencies
+      - name: Install ffmpeg (Python here runs only the bench harness tests)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg
-          pip install pillow
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
@@ -75,9 +74,8 @@ jobs:
           STAGE="dist/nv-broadcast-${VERSION}-linux-x86_64"
           mkdir -p "${STAGE}/rust/target/release"
           cp -a nv-broadcast install-deps.sh README.md LICENSE "${STAGE}/" 2>/dev/null || cp -a nv-broadcast install-deps.sh README.md "${STAGE}/"
-          cp -a nv_broadcast "${STAGE}/"
           mkdir -p "${STAGE}/ui"
-          cp -a ui/index.html ui/main.js ui/preload.js ui/renderer.js ui/styles.css ui/tray.js ui/package.json ui/bun.lock ui/.npmrc "${STAGE}/ui/" 2>/dev/null || cp -a ui/*.js ui/*.html ui/*.css ui/package.json ui/bun.lock ui/.npmrc "${STAGE}/ui/"
+          cp -a ui/index.html ui/main.js ui/daemon.js ui/preload.js ui/renderer.js ui/report.js ui/styles.css ui/tray.js ui/package.json ui/bun.lock ui/.npmrc "${STAGE}/ui/" 2>/dev/null || cp -a ui/*.js ui/*.html ui/*.css ui/package.json ui/bun.lock ui/.npmrc "${STAGE}/ui/"
           cp -a rust/target/release/nvb-cli rust/target/release/nvb-daemon rust/target/release/nvb-camera-worker "${STAGE}/rust/target/release/"
           strip "${STAGE}/rust/target/release/"nvb-* || true
           tar -C dist -czf "dist/nv-broadcast-${VERSION}-linux-x86_64.tar.gz" "nv-broadcast-${VERSION}-linux-x86_64"

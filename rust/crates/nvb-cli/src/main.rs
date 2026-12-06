@@ -20,12 +20,24 @@ use nvb_audio::{
 };
 use nvb_core::camera_state::CameraState;
 use nvb_core::config::{clamp_float, BroadcastConfig, INCOMPATIBLE_GROUPS};
-use nvb_core::devices::build_devices_payload;
-use nvb_core::doctor::{format_doctor_text, run_doctor};
+use nvb_core::devices::{build_devices_payload, probe_capabilities};
+use nvb_core::doctor::{cuda_runtime_hint, format_doctor_text, run_doctor};
 use nvb_core::{APP_NAME, APP_VERSION};
 use serde_json::{json, Map, Value};
 
 const CONFIG_ORACLE_JSON: &str = include_str!("../../../fixtures/config_oracle.json");
+
+/// Shared CUDA-runtime hint when this host has an NVIDIA GPU but no
+/// discoverable ONNX Runtime (GPU segmentation would fall back silently).
+fn gpu_runtime_hint() -> Option<&'static str> {
+    if nvb_video::find_onnxruntime_dylib().is_some() {
+        return None;
+    }
+    let gpu = probe_capabilities()["gpu"]["available"]
+        .as_bool()
+        .unwrap_or(false);
+    cuda_runtime_hint(gpu, false)
+}
 
 /// Python `_parse_bool`: 1/true/on/yes/enable(d) and 0/false/off/no/disable(d).
 fn parse_bool(val: &str) -> Result<bool, String> {
@@ -230,7 +242,9 @@ enum Commands {
     Gui {
         #[arg(long, default_value = "mic", value_parser = ["mic", "speakers", "camera", "files", "settings"])]
         tab: String,
-        #[arg(long)]
+        // Kept hidden for parse compatibility with scripts written for the
+        // retired Python GTK GUI; the Electron UI is launched regardless.
+        #[arg(long, hide = true)]
         gtk: bool,
     },
     /// Start the local HTTP/SSE/MJPEG daemon (nvb-daemon)
@@ -864,7 +878,7 @@ fn main() -> ExitCode {
         }
         Commands::Status => {
             let cfg = BroadcastConfig::load_from_path(&cfg_path);
-            let payload = json!({
+            let mut payload = json!({
                 "version": APP_VERSION,
                 "engine": "rust",
                 "config_path": cfg_path.to_string_lossy(),
@@ -872,6 +886,9 @@ fn main() -> ExitCode {
                 "broadcast_state": cfg.get_broadcast_state(),
                 "virtual_nodes": PipeWireVirtualManager::find_existing_virtual_nodes(),
             });
+            if let Some(hint) = gpu_runtime_hint() {
+                payload["gpu_runtime_hint"] = Value::String(hint.to_string());
+            }
             emit_json(&payload);
             ExitCode::SUCCESS
         }
@@ -1291,6 +1308,9 @@ fn main() -> ExitCode {
             all,
             duration,
         } => {
+            if let Some(hint) = gpu_runtime_hint() {
+                eprintln!("nv-broadcast: GPU segmentation unavailable (no CUDA ONNX Runtime installed). {hint}");
+            }
             let want_mic = all || mic || (!speaker && !camera);
             let want_spk = all || speaker;
             let want_cam = all || camera;
@@ -1361,7 +1381,12 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Commands::Gui { tab, .. } => {
+        Commands::Gui { tab, gtk } => {
+            if gtk {
+                eprintln!(
+                    "nv-broadcast gui: --gtk is deprecated and ignored; launching the Electron UI."
+                );
+            }
             let ui = repo_root().join("ui");
             if !ui.join("main.js").is_file() {
                 eprintln!("ui/main.js not found at {}", ui.display());

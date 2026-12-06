@@ -3,7 +3,7 @@
 
 Runs identical workloads across:
   - `baseline`: No Broadcast (raw media passthrough & zero-process host baseline)
-  - `python`:   Existing Python `nv_broadcast` daemon, DSP, video, and CLI
+  - `python`:   Frozen Python reference (`bench/reference/python_reference.json`, replayed)
   - `rust`:     Rust `nvb-*` workspace (Phase R0 -> R4 automatic capability progression)
 
 Usage:
@@ -28,7 +28,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from bench.adapters.base import TargetAdapter
 from bench.adapters.baseline_adapter import BaselineAdapter
-from bench.adapters.python_adapter import PythonAdapter
+from bench.adapters.python_reference_adapter import PythonReferenceAdapter
 from bench.adapters.rust_adapter import RustAdapter
 from bench.metrics.audio_metrics import build_audio_corpus, compare_target_waveforms, read_wav_mono16
 from bench.reports.render_html import render_html
@@ -232,22 +232,47 @@ def evaluate_gates(suites: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def compute_cross_target_parity(suites: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Compute automated Python-vs-Rust differential parity where both targets produced outputs."""
+    """Compute Python-vs-Rust parity.
+
+    Live waveform parity is only possible when both sides produced WAVs.
+    The frozen Python reference has no WAVs, so fall back to metric-level
+    comparison (Rust gain - frozen Python gain per scenario) and never
+    crash on missing Python WAV paths.
+    """
     parity: dict[str, Any] = {}
 
-    # Audio waveform parity
+    # Audio waveform parity (live only) + metric-level fallback
     s1 = suites.get("audio_quality", {})
     p_sc = (s1.get("python") or {}).get("scenarios") or {}
     r_sc = (s1.get("rust") or {}).get("scenarios") or {}
     if p_sc and r_sc:
         audio_par: dict[str, Any] = {}
+        audio_metric: dict[str, Any] = {}
         for name in p_sc:
-            if name in r_sc and p_sc[name].get("wav_path") and r_sc[name].get("wav_path"):
-                pcm_p, sr = read_wav_mono16(Path(p_sc[name]["wav_path"]))
-                pcm_r, _ = read_wav_mono16(Path(r_sc[name]["wav_path"]))
-                audio_par[name] = compare_target_waveforms(pcm_p, pcm_r, sample_rate=sr)
+            if name not in r_sc:
+                continue
+            p_wav = p_sc[name].get("wav_path")
+            r_wav = r_sc[name].get("wav_path")
+            if p_wav and r_wav and Path(p_wav).is_file() and Path(r_wav).is_file():
+                try:
+                    pcm_p, sr = read_wav_mono16(Path(p_wav))
+                    pcm_r, _ = read_wav_mono16(Path(r_wav))
+                    audio_par[name] = compare_target_waveforms(pcm_p, pcm_r, sample_rate=sr)
+                except Exception:
+                    pass
+            entry: dict[str, Any] = {}
+            for key in ("delta_voice_snr_db", "delta_snr_db", "delta_si_sdr_db", "silence_attenuation_db", "rms_delta_db"):
+                pv = p_sc[name].get(key)
+                rv = r_sc[name].get(key)
+                if isinstance(pv, (int, float)) and isinstance(rv, (int, float)):
+                    entry[f"{key}_diff"] = round(float(rv) - float(pv), 3)
+                    entry[key] = {"python": pv, "rust": rv}
+            if entry:
+                audio_metric[name] = entry
         if audio_par:
             parity["audio_waveform"] = audio_par
+        if audio_metric:
+            parity["audio_metric"] = audio_metric
 
     # HTTP API contract parity
     s5 = suites.get("api_cli", {})
@@ -263,7 +288,7 @@ def compute_cross_target_parity(suites: dict[str, dict[str, Any]]) -> dict[str, 
 def build_adapters(
     target_names: list[str],
     repo_root: Path,
-    python_bin: str | None = None,
+    python_reference: Path | None = None,
     rust_bin: str | None = None,
     rust_release: bool = False,
 ) -> list[TargetAdapter]:
@@ -272,7 +297,7 @@ def build_adapters(
         if t == "baseline":
             adapters.append(BaselineAdapter())
         elif t == "python":
-            adapters.append(PythonAdapter(repo_root, python_bin=python_bin))
+            adapters.append(PythonReferenceAdapter(python_reference, repo_root=repo_root))
         elif t == "rust":
             ra = RustAdapter(repo_root, rust_cli_bin=rust_bin)
             if rust_release:
@@ -292,7 +317,7 @@ def run_benchmark_suite(
     custom_wav: Path | None = None,
     live_camera: bool = False,
     out_dir: Path | None = None,
-    python_bin: str | None = None,
+    python_reference: Path | None = None,
     rust_bin: str | None = None,
     rust_release: bool = False,
     render_html_report: bool = True,
@@ -307,7 +332,7 @@ def run_benchmark_suite(
     adapters = build_adapters(
         targets,
         REPO_ROOT,
-        python_bin=python_bin,
+        python_reference=python_reference,
         rust_bin=rust_bin,
         rust_release=rust_release,
     )
@@ -386,7 +411,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--soak", type=int, default=0, help="Optional memory soak duration in seconds")
     p.add_argument("--wav", type=str, default=None, help="Optional real voice 16-bit WAV file for audio_quality")
     p.add_argument("--live-camera", action="store_true", help="Include live physical webcam probe if present")
-    p.add_argument("--python-bin", type=str, default=None, help="Explicit Python interpreter for PythonAdapter")
+    p.add_argument("--python-reference", type=str, default="bench/reference/python_reference.json", help="Frozen Python reference JSON (default: bench/reference/python_reference.json)")
     p.add_argument("--rust-bin", type=str, default=None, help="Explicit nvb-cli binary path for RustAdapter")
     p.add_argument("--rust-release", action="store_true", help="Build/prefer release nvb-cli binary")
     p.add_argument("--out-dir", type=str, default=None, help="Custom output directory for report artifacts")
@@ -415,7 +440,7 @@ def main(argv: list[str] | None = None) -> int:
         custom_wav=Path(args.wav) if args.wav else None,
         live_camera=args.live_camera,
         out_dir=Path(args.out_dir) if args.out_dir else None,
-        python_bin=args.python_bin,
+        python_reference=Path(args.python_reference) if args.python_reference else None,
         rust_bin=args.rust_bin,
         rust_release=args.rust_release,
         render_html_report=not args.no_html,

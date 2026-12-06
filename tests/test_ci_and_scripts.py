@@ -35,7 +35,9 @@ class TestCIWorkflow(unittest.TestCase):
         self.assertIn("uses: actions/checkout@v4", self.workflow_text)
         self.assertIn("uses: actions/setup-python@v5", self.workflow_text)
         self.assertIn('python-version: "3.12"', self.workflow_text)
-        self.assertIn("pip install pillow", self.workflow_text)
+        # Python is kept only for the bench harness tests; no backend deps.
+        self.assertNotIn("pip install pillow", self.workflow_text)
+        self.assertNotIn("requirements.txt", self.workflow_text)
         self.assertIn("uses: oven-sh/setup-bun@v2", self.workflow_text)
         self.assertIn('bun-version: "1.4.2"', self.workflow_text)
 
@@ -75,6 +77,9 @@ class TestCIWorkflow(unittest.TestCase):
         self.assertIn("workflow_dispatch:", rel_text)
         self.assertIn("softprops/action-gh-release@v2", rel_text)
         self.assertIn("SHA256SUMS.txt", rel_text)
+        self.assertNotIn("cp -a nv_broadcast", rel_text)
+        self.assertNotIn("pip install pillow", rel_text)
+        self.assertIn("ui/daemon.js", rel_text)
         self.assertIsNone(
             re.search(r"\b(?:npm|npx)\b", rel_text),
             "Release workflow must not invoke npm or npx",
@@ -182,10 +187,23 @@ class TestShellScripts(unittest.TestCase):
 
     def test_launcher_hot_path_has_no_python(self) -> None:
         text = (REPO_ROOT / "nv-broadcast").read_text()
-        hot = text.split("# --- hot path")[1]
-        # Only the explicit NVB_ENGINE=python opt-in may mention it.
-        hot_lines = [ln for ln in hot.splitlines() if "python" in ln.lower()]
-        self.assertEqual(hot_lines, ['if [[ "${NVB_ENGINE:-rust}" == "python" ]]; then'])
+        hot = text.split("# --- Rust only")[1]
+        # Only the NVB_ENGINE=python notice may mention Python; it falls through to Rust.
+        # (The split leaves the remainder of the marker comment as the first line.)
+        hot_lines = [
+            ln.strip()
+            for ln in hot.splitlines()[1:]
+            if "python" in ln.lower() and not ln.strip().startswith("#")
+        ]
+        self.assertEqual(
+            hot_lines,
+            [
+                'if [[ "${NVB_ENGINE:-}" == "python" ]]; then',
+                'echo "nv-broadcast: the Python engine was removed; continuing with the Rust engine." >&2',
+            ],
+        )
+        self.assertNotIn("legacy_engine", text)
+        self.assertNotIn("nv_broadcast.cli", text)
 
     def test_launcher_execs_rust_cli_for_every_subcommand(self) -> None:
         d = self._launcher_copy(with_cli=True, with_legacy=True)
@@ -199,12 +217,12 @@ class TestShellScripts(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("cargo build --release", proc.stderr)
 
-    def test_legacy_engine_warns_and_is_refused_when_python_tree_is_gone(self) -> None:
+    def test_python_engine_env_warns_and_continues_with_rust(self) -> None:
         d = self._launcher_copy(with_cli=True, with_legacy=False)
         proc = self._run_launcher(d, "doctor", env_extra={"NVB_ENGINE": "python"})
-        self.assertEqual(proc.returncode, 1)
-        self.assertIn("deprecated", proc.stderr)
-        self.assertIn("no longer shipped", proc.stderr)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Python engine was removed", proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "rust-cli doctor")
 
 
 if __name__ == "__main__":

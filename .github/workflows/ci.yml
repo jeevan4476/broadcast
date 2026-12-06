@@ -21,11 +21,10 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Python test dependencies and ffmpeg
+      - name: Install ffmpeg (Python here runs only the bench harness tests)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg
-          pip install pillow
 
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2

@@ -295,25 +295,6 @@ mod tests {
     }
 
     #[test]
-    fn field_list_matches_python_source() {
-        let py = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../nv_broadcast/v4l2_ctl.py");
-        let Ok(src) = std::fs::read_to_string(py) else {
-            return; // legacy backend not present in this checkout
-        };
-        let body = src.split("class V4L2Control:").nth(1).unwrap();
-        let body = body.split("def to_dict").next().unwrap();
-        let mut fields: Vec<&str> = body
-            .lines()
-            .filter_map(|l| l.trim().split(':').next().filter(|_| l.contains(':')))
-            .collect();
-        fields.sort_unstable();
-        let mut want = CONTROL_FIELDS.to_vec();
-        want.sort_unstable();
-        assert_eq!(fields, want);
-    }
-
-    #[test]
     fn missing_device_is_error_not_panic() {
         assert!(list_controls("/dev/nvb-does-not-exist").is_err());
         assert!(set_control("/dev/nvb-does-not-exist", "brightness", 1).is_err());

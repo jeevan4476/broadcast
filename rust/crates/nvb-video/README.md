@@ -11,7 +11,7 @@ Pure-Rust video effects pipeline with dynamic ONNX Runtime CUDA/CPU portrait mat
 
 ## Dynamic ONNX Runtime Loading
 
-`nvb-video` enables `ort` with `features = ["std", "load-dynamic", "cuda", "api-20"]` so the crate compiles cleanly without CUDA or ONNX Runtime SDK headers installed. At runtime, `RvmSegmenter` locates `libonnxruntime.so*` via `ORT_DYLIB_PATH` or standard local/venv paths and runs `rvm_mobilenetv3_fp32.onnx` on RTX CUDA (`rvm_cuda`) with seamless CPU (`rvm_cpu`) and `fast_portrait` fallbacks.
+`nvb-video` enables `ort` with `features = ["std", "load-dynamic", "cuda", "api-20"]` so the crate compiles cleanly without CUDA or ONNX Runtime SDK headers installed. At runtime, `RvmSegmenter` locates `libonnxruntime.so*` via `ORT_DYLIB_PATH`, the provisioned runtime dir (`download-models --runtime`), `LD_LIBRARY_PATH`, `ldconfig`, or system library dirs (no Python venv paths are searched) and runs `rvm_mobilenetv3_fp32.onnx` on RTX CUDA (`rvm_cuda`) with seamless CPU (`rvm_cpu`) and `fast_portrait` fallbacks.
 
 ## 720p RTX CUDA Benchmarks
 

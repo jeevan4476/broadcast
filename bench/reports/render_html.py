@@ -100,10 +100,23 @@ def _svg_grouped_bars(
     return "\n".join(parts)
 
 
+def _python_label(report: dict[str, Any]) -> str:
+    caps = (report.get("target_capabilities") or {}).get("python") or {}
+    captured = caps.get("captured_at")
+    if not captured:
+        for s in (report.get("suites") or {}).values():
+            py = (s or {}).get("python") or {}
+            if py.get("frozen") and py.get("captured_at"):
+                captured = py["captured_at"]
+                break
+    return f"Python (frozen {str(captured)[:10]})" if captured else "Python"
+
+
 def render_html(report: dict[str, Any]) -> str:
     meta = report.get("meta", {})
     suites = report.get("suites", {})
     gates = report.get("gates", [])
+    py_label = _python_label(report)
 
     # KPI values
     s1 = suites.get("audio_quality", {})
@@ -139,7 +152,7 @@ def render_html(report: dict[str, Any]) -> str:
     if audio_cats:
         audio_series: list[tuple[str, str, list[float | None]]] = []
         if py_sc:
-            audio_series.append(("Python Voice-SNR Gain", "#38bdf8", [py_sc.get(k, {}).get("delta_voice_snr_db") for k in audio_cats]))
+            audio_series.append((f"{py_label} Voice-SNR Gain", "#38bdf8", [py_sc.get(k, {}).get("delta_voice_snr_db") for k in audio_cats]))
         if rs_sc:
             audio_series.append(("Rust Voice-SNR Gain", "#76b900", [rs_sc.get(k, {}).get("delta_voice_snr_db") for k in audio_cats]))
         else:
@@ -205,7 +218,7 @@ def render_html(report: dict[str, Any]) -> str:
                 f"Video Pipeline Sustained FPS ({(s4.get('python') or {}).get('resolution', '')}, {(s4.get('python') or {}).get('backend', '')})",
                 "30 FPS real-time webcam budget reference line",
                 [k.replace("background_", "bg_").replace("combo_blur_keylight_autoframe", "combo_3fx") for k in v_cats],
-                [("Python FPS", "#38bdf8", [py_ve[k]["fps"] for k in v_cats])],
+                [(f"{py_label} FPS", "#38bdf8", [py_ve[k]["fps"] for k in v_cats])],
                 unit=" fps",
                 reference_line=(30.0, "30 FPS budget"),
             )
@@ -337,12 +350,12 @@ def render_html(report: dict[str, Any]) -> str:
 
   <section class="kpis">
     <div class="kpi">
-      <div class="lbl">Audio Voice-SNR Gain (Python vs Raw)</div>
+      <div class="lbl">Audio Voice-SNR Gain ({_esc(py_label)} vs Raw)</div>
       <div class="val">{f'{py_vsnr_gain:+.1f} dB' if py_vsnr_gain is not None else '—'}</div>
       <div class="sub">Mean speech-to-silence SNR gain across noisy corpus</div>
     </div>
     <div class="kpi">
-      <div class="lbl">Python Idle vs Post-CUDA PSS</div>
+      <div class="lbl">{_esc(py_label)} Idle vs Post-CUDA PSS</div>
       <div class="val">{f'{py_idle_pss:.0f} → {py_post_pss:.0f} MB' if (py_idle_pss is not None and py_post_pss is not None) else '—'}</div>
       <div class="sub">Rust target: ≤ 25 MB before &amp; after calls</div>
     </div>
@@ -365,7 +378,7 @@ def render_html(report: dict[str, Any]) -> str:
   <section class="panel">
     <h2>Target Acceptance Gates</h2>
     <table>
-      <thead><tr><th>Gate</th><th style="text-align:right">Baseline</th><th style="text-align:right">Python</th><th style="text-align:right">Rust</th><th>Target</th><th>Status</th></tr></thead>
+      <thead><tr><th>Gate</th><th style="text-align:right">Baseline</th><th style="text-align:right">{_esc(py_label)}</th><th style="text-align:right">Rust</th><th>Target</th><th>Status</th></tr></thead>
       <tbody>{''.join(gate_rows)}</tbody>
     </table>
   </section>
@@ -373,7 +386,7 @@ def render_html(report: dict[str, Any]) -> str:
   <section class="panel">
     <h2>Suite 7: Reliability &amp; Anti-Loop Chaos Matrix</h2>
     <table>
-      <thead><tr><th>Check</th><th>Python</th><th>Rust</th><th>Invariant Verified</th></tr></thead>
+      <thead><tr><th>Check</th><th>{_esc(py_label)}</th><th>Rust</th><th>Invariant Verified</th></tr></thead>
       <tbody>{''.join(rel_rows)}</tbody>
     </table>
   </section>

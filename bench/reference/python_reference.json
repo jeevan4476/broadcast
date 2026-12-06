@@ -1,0 +1,1087 @@
+{
+  "schema_version": 1,
+  "meta": {
+    "captured_at": "2026-12-06T13:32:55Z",
+    "git_sha": "ce58834",
+    "git_branch": "feat/rust-port",
+    "profile": "full",
+    "hostname": "fedora",
+    "platform": "Linux-7.3.6-300.fc45.x86_64-x86_64-with-glibc2.44",
+    "cpu": "13th Gen Intel(R) Core(TM) i7-13700HX",
+    "gpu": "NVIDIA GeForce RTX 4050 Laptop GPU",
+    "python_version": "3.12.16",
+    "frozen": true
+  },
+  "target_capabilities": {
+    "python": {
+      "target": "python",
+      "version": "2.3.0-linux.1",
+      "python_bin": "python3",
+      "audio_backend": "pyrnnoise",
+      "modules": {
+        "numpy": true,
+        "scipy": true,
+        "pyrnnoise": true,
+        "cv2": true,
+        "mediapipe": true,
+        "onnxruntime": true
+      },
+      "display_name": "Python Broadcast (nv_broadcast)",
+      "phase": "oracle",
+      "capabilities": {
+        "audio_quality": true,
+        "audio_latency": true,
+        "memory": true,
+        "video": true,
+        "api_cli": true,
+        "system_impact": true,
+        "reliability": true
+      }
+    }
+  },
+  "suites": {
+    "audio_quality": {
+      "status": "ok",
+      "backend": "pyrnnoise",
+      "scenarios": {
+        "fan": {
+          "input_rms_db": -20.757,
+          "output_rms_db": -19.338,
+          "rms_delta_db": 1.419,
+          "input_peak_db": -6.784,
+          "output_peak_db": -3.016,
+          "input_silence_rms_db": -26.08,
+          "output_silence_rms_db": -35.997,
+          "silence_attenuation_db": 9.917,
+          "input_speech_rms_db": -18.542,
+          "output_speech_rms_db": -16.502,
+          "input_voice_snr_db": 7.537,
+          "output_voice_snr_db": 19.495,
+          "delta_voice_snr_db": 11.957,
+          "spectral_centroid_hz": 2333.84,
+          "input_snr_db": 3.833,
+          "output_snr_db": 0.018,
+          "delta_snr_db": -3.815,
+          "input_si_sdr_db": 3.779,
+          "output_si_sdr_db": -0.212,
+          "delta_si_sdr_db": -3.991,
+          "input_seg_snr_db": 4.473,
+          "output_seg_snr_db": -0.625,
+          "delta_seg_snr_db": -5.099,
+          "speech_preservation_db": 2.839,
+          "alignment_lag_samples": 945,
+          "elapsed_ms": 428.167,
+          "meter": {
+            "input_rms_db": -25.6,
+            "output_rms_db": -64.1,
+            "input_peak_db": -16.0,
+            "output_peak_db": -55.5,
+            "noise_reduction_db": 38.5,
+            "speech_prob": 0.01,
+            "gate_open": false,
+            "backend": "pyrnnoise"
+          },
+          "description": "Speech + stationary laptop fan roar + 120/240 Hz hum"
+        },
+        "typing": {
+          "input_rms_db": -22.055,
+          "output_rms_db": -18.113,
+          "rms_delta_db": 3.942,
+          "input_peak_db": -1.979,
+          "output_peak_db": -2.676,
+          "input_silence_rms_db": -36.652,
+          "output_silence_rms_db": -36.843,
+          "silence_attenuation_db": 0.191,
+          "input_speech_rms_db": -19.247,
+          "output_speech_rms_db": -15.259,
+          "input_voice_snr_db": 17.405,
+          "output_voice_snr_db": 21.584,
+          "delta_voice_snr_db": 4.179,
+          "spectral_centroid_hz": 1870.45,
+          "input_snr_db": 14.251,
+          "output_snr_db": -0.474,
+          "delta_snr_db": -14.725,
+          "input_si_sdr_db": 14.259,
+          "output_si_sdr_db": 1.539,
+          "delta_si_sdr_db": -12.719,
+          "input_seg_snr_db": 33.119,
+          "output_seg_snr_db": -1.421,
+          "delta_seg_snr_db": -34.54,
+          "speech_preservation_db": 4.082,
+          "alignment_lag_samples": 945,
+          "elapsed_ms": 328.885,
+          "meter": {
+            "input_rms_db": -90.0,
+            "output_rms_db": -90.0,
+            "input_peak_db": -90.0,
+            "output_peak_db": -90.0,
+            "noise_reduction_db": 0.0,
+            "speech_prob": 0.0,
+            "gate_open": false,
+            "backend": "pyrnnoise"
+          },
+          "description": "Speech + mechanical keyboard transients"
+        },
+        "echo": {
+          "input_rms_db": -20.969,
+          "output_rms_db": -19.091,
+          "rms_delta_db": 1.877,
+          "input_peak_db": -6.402,
+          "output_peak_db": -1.944,
+          "input_silence_rms_db": -40.924,
+          "output_silence_rms_db": -42.984,
+          "silence_attenuation_db": 2.059,
+          "input_speech_rms_db": -18.108,
+          "output_speech_rms_db": -16.218,
+          "input_voice_snr_db": 22.816,
+          "output_voice_snr_db": 26.766,
+          "delta_voice_snr_db": 3.95,
+          "spectral_centroid_hz": 1003.56,
+          "input_snr_db": 5.497,
+          "output_snr_db": -0.156,
+          "delta_snr_db": -5.653,
+          "input_si_sdr_db": 5.733,
+          "output_si_sdr_db": -0.07,
+          "delta_si_sdr_db": -5.803,
+          "input_seg_snr_db": 6.893,
+          "output_seg_snr_db": -0.107,
+          "delta_seg_snr_db": -7.001,
+          "speech_preservation_db": 3.123,
+          "alignment_lag_samples": 470,
+          "elapsed_ms": 199.465,
+          "meter": {
+            "input_rms_db": -90.0,
+            "output_rms_db": -90.0,
+            "input_peak_db": -90.0,
+            "output_peak_db": -90.0,
+            "noise_reduction_db": 0.0,
+            "speech_prob": 0.1,
+            "gate_open": false,
+            "backend": "pyrnnoise"
+          },
+          "description": "Speech + room reflections (45ms, 95ms, 160ms)"
+        },
+        "fan_echo": {
+          "input_rms_db": -19.82,
+          "output_rms_db": -20.654,
+          "rms_delta_db": -0.834,
+          "input_peak_db": -4.873,
+          "output_peak_db": -1.591,
+          "input_silence_rms_db": -25.922,
+          "output_silence_rms_db": -43.613,
+          "silence_attenuation_db": 17.691,
+          "input_speech_rms_db": -17.488,
+          "output_speech_rms_db": -17.783,
+          "input_voice_snr_db": 8.434,
+          "output_voice_snr_db": 25.83,
+          "delta_voice_snr_db": 17.396,
+          "spectral_centroid_hz": 2024.2,
+          "input_snr_db": 1.558,
+          "output_snr_db": 0.516,
+          "delta_snr_db": -1.041,
+          "input_si_sdr_db": 1.733,
+          "output_si_sdr_db": -1.456,
+          "delta_si_sdr_db": -3.189,
+          "input_seg_snr_db": 1.464,
+          "output_seg_snr_db": 0.361,
+          "delta_seg_snr_db": -1.104,
+          "speech_preservation_db": 1.558,
+          "alignment_lag_samples": 1426,
+          "elapsed_ms": 586.552,
+          "meter": {
+            "input_rms_db": -25.6,
+            "output_rms_db": -67.4,
+            "input_peak_db": -16.0,
+            "output_peak_db": -57.8,
+            "noise_reduction_db": 41.8,
+            "speech_prob": 0.01,
+            "gate_open": false,
+            "backend": "pyrnnoise"
+          },
+          "description": "Speech + laptop fan noise + room reverb"
+        },
+        "pure_noise": {
+          "input_rms_db": -26.056,
+          "output_rms_db": -46.223,
+          "rms_delta_db": -20.167,
+          "input_peak_db": -13.697,
+          "output_peak_db": -22.767,
+          "input_silence_rms_db": -26.056,
+          "output_silence_rms_db": -46.223,
+          "silence_attenuation_db": 20.167,
+          "input_speech_rms_db": -90.0,
+          "output_speech_rms_db": -90.0,
+          "input_voice_snr_db": -63.944,
+          "output_voice_snr_db": -43.777,
+          "delta_voice_snr_db": 20.167,
+          "spectral_centroid_hz": 5577.41,
+          "agc_noise_safety_pass": true,
+          "elapsed_ms": 413.561,
+          "meter": {
+            "input_rms_db": -25.6,
+            "output_rms_db": -43.0,
+            "input_peak_db": -16.0,
+            "output_peak_db": -34.4,
+            "noise_reduction_db": 17.5,
+            "speech_prob": 0.31,
+            "gate_open": true,
+            "backend": "pyrnnoise"
+          },
+          "description": "Stationary fan noise with zero speech (AGC pumping safety test)"
+        },
+        "studio_voice_warm": {
+          "input_rms_db": -19.82,
+          "output_rms_db": -19.562,
+          "rms_delta_db": 0.258,
+          "input_peak_db": -4.873,
+          "output_peak_db": -1.169,
+          "input_silence_rms_db": -25.922,
+          "output_silence_rms_db": -41.16,
+          "silence_attenuation_db": 15.238,
+          "input_speech_rms_db": -17.488,
+          "output_speech_rms_db": -16.694,
+          "input_voice_snr_db": 8.434,
+          "output_voice_snr_db": 24.466,
+          "delta_voice_snr_db": 16.032,
+          "spectral_centroid_hz": 1729.02,
+          "input_snr_db": 1.558,
+          "output_snr_db": -0.365,
+          "delta_snr_db": -1.922,
+          "input_si_sdr_db": 1.733,
+          "output_si_sdr_db": -1.427,
+          "delta_si_sdr_db": -3.16,
+          "input_seg_snr_db": 1.464,
+          "output_seg_snr_db": -0.502,
+          "delta_seg_snr_db": -1.966,
+          "speech_preservation_db": 2.647,
+          "alignment_lag_samples": 1427,
+          "elapsed_ms": 611.904,
+          "meter": {
+            "input_rms_db": -25.6,
+            "output_rms_db": -65.6,
+            "input_peak_db": -16.0,
+            "output_peak_db": -56.2,
+            "noise_reduction_db": 40.1,
+            "speech_prob": 0.01,
+            "gate_open": false,
+            "backend": "pyrnnoise"
+          },
+          "description": "Studio Voice (warm profile) on fan + echo call environment"
+        },
+        "typing_echo": {
+          "input_rms_db": -20.842,
+          "output_rms_db": -19.189,
+          "rms_delta_db": 1.652,
+          "input_peak_db": -1.03,
+          "output_peak_db": -1.06,
+          "input_silence_rms_db": -35.286,
+          "output_silence_rms_db": -45.596,
+          "silence_attenuation_db": 10.31,
+          "input_speech_rms_db": -18.036,
+          "output_speech_rms_db": -16.312,
+          "input_voice_snr_db": 17.25,
+          "output_voice_snr_db": 29.284,
+          "delta_voice_snr_db": 12.034,
+          "spectral_centroid_hz": 2383.45,
+          "input_snr_db": 4.949,
+          "output_snr_db": -0.41,
+          "delta_snr_db": -5.359,
+          "input_si_sdr_db": 5.192,
+          "output_si_sdr_db": -0.795,
+          "delta_si_sdr_db": -5.987,
+          "input_seg_snr_db": 6.553,
+          "output_seg_snr_db": -0.365,
+          "delta_seg_snr_db": -6.918,
+          "speech_preservation_db": 3.029,
+          "alignment_lag_samples": 1426,
+          "elapsed_ms": 491.022,
+          "meter": {
+            "input_rms_db": -90.0,
+            "output_rms_db": -90.0,
+            "input_peak_db": -90.0,
+            "output_peak_db": -90.0,
+            "noise_reduction_db": 0.0,
+            "speech_prob": 0.0,
+            "gate_open": false,
+            "backend": "pyrnnoise"
+          },
+          "description": "Speech + keyboard clicks + room reverb"
+        },
+        "studio_voice_bright": {
+          "input_rms_db": -20.757,
+          "output_rms_db": -21.607,
+          "rms_delta_db": -0.85,
+          "input_peak_db": -6.784,
+          "output_peak_db": -2.715,
+          "input_silence_rms_db": -26.08,
+          "output_silence_rms_db": -43.189,
+          "silence_attenuation_db": 17.109,
+          "input_speech_rms_db": -18.542,
+          "output_speech_rms_db": -18.74,
+          "input_voice_snr_db": 7.537,
+          "output_voice_snr_db": 24.449,
+          "delta_voice_snr_db": 16.912,
+          "spectral_centroid_hz": 2847.81,
+          "input_snr_db": 3.833,
+          "output_snr_db": 1.331,
+          "delta_snr_db": -2.502,
+          "input_si_sdr_db": 3.779,
+          "output_si_sdr_db": -1.133,
+          "delta_si_sdr_db": -4.912,
+          "input_seg_snr_db": 4.473,
+          "output_seg_snr_db": 1.01,
+          "delta_seg_snr_db": -3.463,
+          "speech_preservation_db": 0.601,
+          "alignment_lag_samples": 1423,
+          "elapsed_ms": 620.472,
+          "meter": {
+            "input_rms_db": -25.6,
+            "output_rms_db": -67.9,
+            "input_peak_db": -16.0,
+            "output_peak_db": -58.3,
+            "noise_reduction_db": 42.3,
+            "speech_prob": 0.01,
+            "gate_open": false,
+            "backend": "pyrnnoise"
+          },
+          "description": "Studio Voice (bright profile) on fan noise"
+        },
+        "studio_voice_full": {
+          "input_rms_db": -20.757,
+          "output_rms_db": -20.242,
+          "rms_delta_db": 0.516,
+          "input_peak_db": -6.784,
+          "output_peak_db": -1.927,
+          "input_silence_rms_db": -26.08,
+          "output_silence_rms_db": -41.027,
+          "silence_attenuation_db": 14.948,
+          "input_speech_rms_db": -18.542,
+          "output_speech_rms_db": -17.377,
+          "input_voice_snr_db": 7.537,
+          "output_voice_snr_db": 23.65,
+          "delta_voice_snr_db": 16.113,
+          "spectral_centroid_hz": 2331.15,
+          "input_snr_db": 3.833,
+          "output_snr_db": 0.383,
+          "delta_snr_db": -3.45,
+          "input_si_sdr_db": 3.779,
+          "output_si_sdr_db": -1.086,
+          "delta_si_sdr_db": -4.865,
+          "input_seg_snr_db": 4.473,
+          "output_seg_snr_db": 0.16,
+          "delta_seg_snr_db": -4.313,
+          "speech_preservation_db": 1.964,
+          "alignment_lag_samples": 1426,
+          "elapsed_ms": 586.463,
+          "meter": {
+            "input_rms_db": -25.6,
+            "output_rms_db": -66.9,
+            "input_peak_db": -16.0,
+            "output_peak_db": -57.3,
+            "noise_reduction_db": 41.3,
+            "speech_prob": 0.01,
+            "gate_open": false,
+            "backend": "pyrnnoise"
+          },
+          "description": "Studio Voice (full profile) on fan noise"
+        }
+      },
+      "summary": {
+        "mean_delta_snr_db": -4.808,
+        "mean_delta_si_sdr_db": -5.578,
+        "mean_silence_attenuation_db": 11.959,
+        "pure_noise_agc_safe": true
+      }
+    },
+    "audio_latency": {
+      "status": "ok",
+      "backend": "pyrnnoise",
+      "workloads": {
+        "noise_removal": {
+          "frames": 10000,
+          "audio_sec": 100.0,
+          "wall_ms": 9980.782,
+          "rtf": 0.099808,
+          "single_core_cpu_pct": 9.981,
+          "budget_misses_2ms": 0,
+          "budget_misses_10ms": 0,
+          "latency_us": {
+            "count": 10000,
+            "min": 959.919,
+            "mean": 996.556,
+            "p50": 990.095,
+            "p95": 1043.096,
+            "p99": 1082.758,
+            "p999": 1170.01,
+            "max": 1371.857
+          }
+        },
+        "room_echo_removal": {
+          "frames": 10000,
+          "audio_sec": 100.0,
+          "wall_ms": 14619.571,
+          "rtf": 0.146196,
+          "single_core_cpu_pct": 14.62,
+          "budget_misses_2ms": 68,
+          "budget_misses_10ms": 0,
+          "latency_us": {
+            "count": 10000,
+            "min": 1232.669,
+            "mean": 1460.09,
+            "p50": 1446.38,
+            "p95": 1633.047,
+            "p99": 1920.805,
+            "p999": 2623.737,
+            "max": 3761.733
+          }
+        },
+        "studio_voice": {
+          "frames": 10000,
+          "audio_sec": 100.0,
+          "wall_ms": 14879.513,
+          "rtf": 0.148795,
+          "single_core_cpu_pct": 14.88,
+          "budget_misses_2ms": 4,
+          "budget_misses_10ms": 1,
+          "latency_us": {
+            "count": 10000,
+            "min": 1278.636,
+            "mean": 1485.987,
+            "p50": 1490.941,
+            "p95": 1569.76,
+            "p99": 1637.942,
+            "p999": 1891.752,
+            "max": 20685.027
+          }
+        }
+      },
+      "pcm_primitive": {
+        "status": "ok",
+        "frames": 10000,
+        "audio_sec": 100.0,
+        "wall_ms": 3531.149,
+        "rtf": 0.035311,
+        "latency_us": {
+          "count": 10000,
+          "min": 341.473,
+          "mean": 352.872,
+          "p50": 352.391,
+          "p95": 360.847,
+          "p99": 366.776,
+          "p999": 380.899,
+          "max": 409.693
+        }
+      },
+      "pipewire_top": {
+        "available": true,
+        "node_count": 23,
+        "running_nodes": 13,
+        "total_xrun_errors": 5917370,
+        "broadcast_nodes": [
+          {
+            "state": "R",
+            "id": 51,
+            "quant": 0,
+            "rate": 0,
+            "wait": "0.0us",
+            "busy": "0.0us",
+            "w_q": "???",
+            "b_q": "???",
+            "err": 0,
+            "name": "F32P 2 48000 nv_broadcast_speakers"
+          },
+          {
+            "state": "R",
+            "id": 112,
+            "quant": 0,
+            "rate": 0,
+            "wait": "0.0us",
+            "busy": "0.0us",
+            "w_q": "???",
+            "b_q": "???",
+            "err": 0,
+            "name": "F32P 2 48000 nv_broadcast_mic_bus"
+          },
+          {
+            "state": "R",
+            "id": 118,
+            "quant": 0,
+            "rate": 0,
+            "wait": "0.0us",
+            "busy": "0.0us",
+            "w_q": "???",
+            "b_q": "???",
+            "err": 0,
+            "name": "F32P 2 0 nv_broadcast_mic"
+          },
+          {
+            "state": "R",
+            "id": 119,
+            "quant": 0,
+            "rate": 0,
+            "wait": "0.0us",
+            "busy": "0.0us",
+            "w_q": "???",
+            "b_q": "???",
+            "err": 0,
+            "name": "F32P 2 0 input.nv_broadcast_mic"
+          }
+        ]
+      }
+    },
+    "memory": {
+      "status": "ok",
+      "checkpoints": {
+        "idle_standby": {
+          "status": "ok",
+          "process_count": 1,
+          "rss_mb": 130.88,
+          "pss_mb": 117.68,
+          "private_dirty_mb": 77.07,
+          "threads": 47,
+          "open_fds": 4,
+          "process_vram_mib": 0.0,
+          "gpu_pstate": "P8"
+        },
+        "active_audio_call": {
+          "status": "ok",
+          "process_count": 1,
+          "rss_mb": 136.88,
+          "pss_mb": 124.83,
+          "private_dirty_mb": 72.44,
+          "threads": 77,
+          "open_fds": 3,
+          "process_vram_mib": 0.0,
+          "gpu_pstate": "P8",
+          "meta": {
+            "backend": "pyrnnoise"
+          }
+        },
+        "active_video_cpu": {
+          "status": "ok",
+          "process_count": 1,
+          "rss_mb": 547.02,
+          "pss_mb": 530.32,
+          "private_dirty_mb": 331.24,
+          "threads": 97,
+          "open_fds": 26,
+          "process_vram_mib": 0.0,
+          "gpu_pstate": "P8",
+          "meta": {
+            "backend": "rvm_cpu"
+          }
+        },
+        "active_video_cuda": {
+          "status": "ok",
+          "process_count": 1,
+          "rss_mb": 1332.0,
+          "pss_mb": 1298.23,
+          "private_dirty_mb": 848.08,
+          "threads": 102,
+          "open_fds": 62,
+          "process_vram_mib": 232.0,
+          "gpu_pstate": "P0",
+          "meta": {
+            "backend": "rvm_cuda"
+          }
+        },
+        "post_call_idle": {
+          "status": "ok",
+          "process_count": 1,
+          "rss_mb": 1326.32,
+          "pss_mb": 1292.1,
+          "private_dirty_mb": 843.43,
+          "threads": 82,
+          "open_fds": 61,
+          "process_vram_mib": 88.0,
+          "gpu_pstate": "P0",
+          "meta": {
+            "prior_backend": "rvm_cuda",
+            "wait_sec": 15.0
+          }
+        }
+      },
+      "live_systemd_service": {
+        "main_pid": 1753,
+        "process_count": 8,
+        "rss_mb": 103.84,
+        "pss_mb": 60.85,
+        "private_dirty_mb": 56.12,
+        "threads": 65,
+        "open_fds": 105,
+        "process_vram_mib": 0.0,
+        "gpu_pstate": "P8"
+      }
+    },
+    "video": {
+      "status": "ok",
+      "backend": "rvm_cuda",
+      "face_backend": "mediapipe_face_landmarker",
+      "resolution": "1280x720",
+      "mask_vs_synthetic_gt": {
+        "iou": 0.3009,
+        "mae": 0.1699
+      },
+      "effects": {
+        "background_blur_perf": {
+          "status": "ok",
+          "frames": 30,
+          "fps": 37.97,
+          "latency_ms": {
+            "count": 30,
+            "min": 23.589,
+            "mean": 26.336,
+            "p50": 24.235,
+            "p95": 38.033,
+            "p99": 38.146,
+            "p999": 38.146,
+            "max": 38.146
+          },
+          "budget_misses_33ms": 4,
+          "psnr_vs_raw_db": 23.35,
+          "ssim_vs_raw": 0.9155,
+          "bg_smoothness_delta_pct": 54.08
+        },
+        "background_blur_quality": {
+          "status": "ok",
+          "frames": 30,
+          "fps": 29.44,
+          "latency_ms": {
+            "count": 30,
+            "min": 25.993,
+            "mean": 33.97,
+            "p50": 28.922,
+            "p95": 46.348,
+            "p99": 48.007,
+            "p999": 48.007,
+            "max": 48.007
+          },
+          "budget_misses_33ms": 12,
+          "psnr_vs_raw_db": 23.27,
+          "ssim_vs_raw": 0.9119,
+          "bg_smoothness_delta_pct": 55.33
+        },
+        "background_replace": {
+          "status": "ok",
+          "frames": 30,
+          "fps": 43.81,
+          "latency_ms": {
+            "count": 30,
+            "min": 22.242,
+            "mean": 22.828,
+            "p50": 22.824,
+            "p95": 23.163,
+            "p99": 23.403,
+            "p999": 23.403,
+            "max": 23.403
+          },
+          "budget_misses_33ms": 0,
+          "psnr_vs_raw_db": 11.2,
+          "ssim_vs_raw": 0.7836,
+          "bg_smoothness_delta_pct": 93.94
+        },
+        "background_remove": {
+          "status": "ok",
+          "frames": 30,
+          "fps": 34.98,
+          "latency_ms": {
+            "count": 30,
+            "min": 27.993,
+            "mean": 28.588,
+            "p50": 28.501,
+            "p95": 29.183,
+            "p99": 29.431,
+            "p999": 29.431,
+            "max": 29.431
+          },
+          "budget_misses_33ms": 0,
+          "psnr_vs_raw_db": 5.76,
+          "ssim_vs_raw": 0.6825,
+          "bg_smoothness_delta_pct": 93.73
+        },
+        "video_noise_removal": {
+          "status": "ok",
+          "frames": 30,
+          "fps": 15.77,
+          "latency_ms": {
+            "count": 30,
+            "min": 53.369,
+            "mean": 63.412,
+            "p50": 55.646,
+            "p95": 80.385,
+            "p99": 83.53,
+            "p999": 83.53,
+            "max": 83.53
+          },
+          "budget_misses_33ms": 30,
+          "psnr_vs_raw_db": 26.44,
+          "ssim_vs_raw": 0.5867,
+          "bg_smoothness_delta_pct": 82.35,
+          "psnr_noisy_vs_clean_db": 25.26,
+          "psnr_denoised_vs_clean_db": 38.88,
+          "denoise_psnr_gain_db": 13.62
+        },
+        "combo_blur_keylight_autoframe": {
+          "status": "ok",
+          "frames": 30,
+          "fps": 12.55,
+          "latency_ms": {
+            "count": 30,
+            "min": 69.148,
+            "mean": 79.676,
+            "p50": 71.159,
+            "p95": 114.134,
+            "p99": 118.092,
+            "p999": 118.092,
+            "max": 118.092
+          },
+          "budget_misses_33ms": 30,
+          "psnr_vs_raw_db": 12.65,
+          "ssim_vs_raw": 0.8053,
+          "bg_smoothness_delta_pct": 57.68
+        }
+      },
+      "strips": [
+        "background_blur_quality_python.png",
+        "background_replace_python.png",
+        "combo_blur_keylight_autoframe_python.png"
+      ]
+    },
+    "api_cli": {
+      "status": "ok",
+      "config_bench": {
+        "status": "ok",
+        "iterations": 2000,
+        "wall_ms": 607.339,
+        "ops_per_sec": 3293.1,
+        "last_conflicts_disabled": 2,
+        "latency": {
+          "count": 2000,
+          "min_us": 284.061,
+          "mean_us": 303.286,
+          "p50_us": 294.454,
+          "p95_us": 354.353,
+          "p99_us": 493.961,
+          "p999_us": 542.158,
+          "max_us": 761.806
+        }
+      },
+      "cli_cold_start_ms": {
+        "version": {
+          "count": 15,
+          "min": 1369.036,
+          "mean": 1428.732,
+          "p50": 1414.445,
+          "p95": 1489.703,
+          "p99": 1523.226,
+          "p999": 1523.226,
+          "max": 1523.226
+        },
+        "status": {
+          "count": 15,
+          "min": 1423.879,
+          "mean": 1482.343,
+          "p50": 1485.612,
+          "p95": 1532.232,
+          "p99": 1562.496,
+          "p999": 1562.496,
+          "max": 1562.496
+        },
+        "effects": {
+          "count": 15,
+          "min": 1346.996,
+          "mean": 1430.285,
+          "p50": 1427.7,
+          "p95": 1491.653,
+          "p99": 1592.292,
+          "p999": 1592.292,
+          "max": 1592.292
+        },
+        "devices": {
+          "count": 15,
+          "min": 1423.832,
+          "mean": 1504.774,
+          "p50": 1501.937,
+          "p95": 1570.75,
+          "p99": 1585.821,
+          "p999": 1585.821,
+          "max": 1585.821
+        },
+        "doctor": {
+          "count": 15,
+          "min": 1652.684,
+          "mean": 1748.579,
+          "p50": 1691.116,
+          "p95": 1939.791,
+          "p99": 1992.769,
+          "p999": 1992.769,
+          "max": 1992.769
+        }
+      },
+      "daemon_boot_ms": 1399.48,
+      "http_endpoints": {
+        "GET /api/health": {
+          "requests": 100,
+          "req_per_sec": 552.3,
+          "latency_ms": {
+            "count": 100,
+            "min": 1.419,
+            "mean": 1.809,
+            "p50": 1.779,
+            "p95": 2.139,
+            "p99": 2.232,
+            "p999": 3.681,
+            "max": 3.681
+          }
+        },
+        "GET /api/state": {
+          "requests": 100,
+          "req_per_sec": 2.3,
+          "latency_ms": {
+            "count": 100,
+            "min": 331.451,
+            "mean": 429.171,
+            "p50": 435.007,
+            "p95": 553.558,
+            "p99": 577.621,
+            "p999": 580.881,
+            "max": 580.881
+          }
+        },
+        "GET /api/devices": {
+          "requests": 20,
+          "req_per_sec": 6.8,
+          "latency_ms": {
+            "count": 20,
+            "min": 136.081,
+            "mean": 146.561,
+            "p50": 145.702,
+            "p95": 159.589,
+            "p99": 159.953,
+            "p999": 159.953,
+            "max": 159.953
+          }
+        },
+        "POST /api/effect": {
+          "requests": 100,
+          "req_per_sec": 363.2,
+          "latency_ms": {
+            "count": 100,
+            "min": 2.203,
+            "mean": 2.748,
+            "p50": 2.733,
+            "p95": 3.084,
+            "p99": 3.442,
+            "p999": 3.658,
+            "max": 3.658
+          }
+        }
+      },
+      "sse_fanout": {
+        "1_clients": {
+          "events_received_total": 19,
+          "rss_mb": 129.36,
+          "cpu_ms_per_sec": 0.0,
+          "total_ctxt_per_sec": 2.43
+        },
+        "5_clients": {
+          "events_received_total": 99,
+          "rss_mb": 129.63,
+          "cpu_ms_per_sec": 24.135,
+          "total_ctxt_per_sec": 2.41
+        }
+      },
+      "contract_snapshot": {
+        "unauthorized_status": 401,
+        "unauthorized_keys": [
+          "error"
+        ],
+        "health_status": 200,
+        "health_keys": [
+          "ok",
+          "version"
+        ],
+        "state_status": 200,
+        "state_keys": [
+          "app",
+          "capabilities",
+          "catalog",
+          "config",
+          "devices",
+          "incompatible_groups",
+          "models",
+          "telemetry",
+          "virtual_nodes"
+        ],
+        "devices_status": 200,
+        "devices_keys": [
+          "bluetooth_cards",
+          "cameras",
+          "defaults",
+          "loopback_cameras",
+          "microphones",
+          "speakers"
+        ],
+        "post_effect_status": 200,
+        "post_effect_keys": [
+          "applied",
+          "config",
+          "disabled_conflicts",
+          "errors",
+          "ok"
+        ],
+        "post_effect_applied": [
+          "studio_voice"
+        ]
+      }
+    },
+    "system_impact": {
+      "status": "ok",
+      "window_sec": 15.032,
+      "process_overhead": {
+        "process_count": 1,
+        "rss_mb": 128.36,
+        "pss_mb": 114.86,
+        "threads": 47,
+        "open_fds": 4,
+        "cpu_ms_per_sec": 0.0,
+        "cpu_core_pct": 0.0,
+        "voluntary_ctxt_per_sec": 2.0,
+        "nonvoluntary_ctxt_per_sec": 0.0,
+        "total_ctxt_per_sec": 2.0
+      },
+      "gpu": {
+        "start": {
+          "available": true,
+          "name": "NVIDIA GeForce RTX 4050 Laptop GPU",
+          "pstate": "P8",
+          "power_draw_w": 4.85,
+          "gpu_vram_used_mib": 9.0,
+          "gpu_util_pct": 0.0,
+          "process_vram_mib": 0.0
+        },
+        "end": {
+          "available": true,
+          "name": "NVIDIA GeForce RTX 4050 Laptop GPU",
+          "pstate": "P8",
+          "power_draw_w": 4.83,
+          "gpu_vram_used_mib": 9.0,
+          "gpu_util_pct": 0.0,
+          "process_vram_mib": 0.0
+        },
+        "pstate": "P8",
+        "power_draw_w": 4.83,
+        "process_vram_mib": 0.0
+      },
+      "power": {
+        "start": {
+          "battery": {
+            "available": true,
+            "name": "BAT1",
+            "status": "Charging",
+            "power_now_w": 47.771
+          },
+          "intel_rapl": "unavailable_nonroot"
+        },
+        "end": {
+          "battery": {
+            "available": true,
+            "name": "BAT1",
+            "status": "Charging",
+            "power_now_w": 47.769
+          },
+          "intel_rapl": "unavailable_nonroot"
+        }
+      },
+      "pipewire_top": {
+        "available": true,
+        "node_count": 23,
+        "running_nodes": 13,
+        "total_xrun_errors": 0,
+        "broadcast_nodes": [
+          {
+            "state": "R",
+            "id": 115,
+            "quant": 0,
+            "rate": 0,
+            "wait": "0.0us",
+            "busy": "0.0us",
+            "w_q": "???",
+            "b_q": "???",
+            "err": 0,
+            "name": "F32P 2 48000 nv_broadcast_mic_bus"
+          },
+          {
+            "state": "R",
+            "id": 125,
+            "quant": 0,
+            "rate": 0,
+            "wait": "0.0us",
+            "busy": "0.0us",
+            "w_q": "???",
+            "b_q": "???",
+            "err": 0,
+            "name": "F32P 2 0 nv_broadcast_mic"
+          },
+          {
+            "state": "R",
+            "id": 116,
+            "quant": 0,
+            "rate": 0,
+            "wait": "0.0us",
+            "busy": "0.0us",
+            "w_q": "???",
+            "b_q": "???",
+            "err": 0,
+            "name": "F32P 2 0 input.nv_broadcast_mic"
+          },
+          {
+            "state": "R",
+            "id": 157,
+            "quant": 512,
+            "rate": 48000,
+            "wait": "113.0us",
+            "busy": "18.4us",
+            "w_q": "0.01",
+            "b_q": "0.00",
+            "err": 0,
+            "name": "F32P 2 48000 nv_broadcast_speakers"
+          }
+        ]
+      }
+    },
+    "reliability": {
+      "status": "ok",
+      "phase": "oracle",
+      "passed": 5,
+      "total": 5,
+      "checks": [
+        {
+          "name": "feedback_loop_rejection",
+          "passed": true,
+          "detail": "is_virtual_broadcast_node blocks all virtual Broadcast nodes and allows physical devices"
+        },
+        {
+          "name": "isolated_stream_properties",
+          "passed": true,
+          "detail": "build_isolated_pw_cat_cmd sets node.autoconnect=false and node.dont-reconnect=true"
+        },
+        {
+          "name": "dropped_link_detection",
+          "passed": true,
+          "detail": "parse_pw_links detects dropped link edge"
+        },
+        {
+          "name": "corrupt_config_recovery",
+          "passed": true,
+          "detail": "BroadcastConfig recovers cleanly from truncated JSON to sanitized defaults"
+        },
+        {
+          "name": "camera_standby_state_machine",
+          "passed": true,
+          "detail": "On-demand standby config defaults and idle_timeout clamping verified"
+        }
+      ]
+    }
+  }
+}

@@ -1,7 +1,7 @@
 """Rust Broadcast (`nvb-*`) target adapter.
 
 Drives the compiled `nvb-cli` and `nvb-daemon` binaries using the exact same
-JSON / HTTP / `/proc` contract as `PythonAdapter`:
+JSON / HTTP / `/proc` contract as the former Python adapter:
 - Audio quality & latency (`nvb-cli bench audio-file` / `audio-loop`)
 - Memory lifecycle across 5 states (`nvb-daemon` idle, active audio, isolated
   camera worker spawn & 100% OS RAM/VRAM reclamation on exit)
@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import Any
 
 from bench.adapters.base import TargetAdapter
-from bench.adapters.python_adapter import detect_python_binary
 from bench.metrics.audio_metrics import (
     AudioScenario,
     evaluate_audio_clip,

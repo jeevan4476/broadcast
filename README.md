@@ -1,6 +1,6 @@
 # Broadcast (Linux)
 
-Native Rust + GPU-accelerated Linux recreation of NVIDIA Broadcast 2.3.0 for PipeWire audio, V4L2 webcams, and NVIDIA CUDA GPUs — with a Bun-managed Electron desktop UI and an instant Python fallback (`NVB_ENGINE=python`).
+Native Rust + GPU-accelerated Linux recreation of NVIDIA Broadcast 2.3.0 for PipeWire audio, V4L2 webcams, and NVIDIA CUDA GPUs — with a Bun-managed Electron desktop UI. Rust-only runtime; no Python is required at runtime.
 
 ## Key Capabilities
 
@@ -13,30 +13,30 @@ Native Rust + GPU-accelerated Linux recreation of NVIDIA Broadcast 2.3.0 for Pip
 - **Virtual Camera (`NVIDIA Broadcast Camera`)**
   - Isolated short-lived `nvb-camera-worker` process running **Robust Video Matting (`rvm_mobilenetv3_fp32.onnx`)** via dynamic ONNX Runtime CUDA (`rvm_cuda`), CPU (`rvm_cpu`), or pure-Rust `fast_portrait` fallback.
   - Background Blur (`performance` / `quality`), Background Replacement (custom image or 4 studio presets), Background Removal (chroma key), Auto Frame, edge-preserving Video Noise Removal, Virtual Key Light, Vignette, Mirror, and Split Preview.
-  - **100% OS RAM & VRAM reclamation:** exiting the isolated camera worker returns daemon memory to **4.9 MB PSS / 0 MiB VRAM** immediately after a video call ends.
+  - **Worker-exit VRAM reclamation:** exiting the isolated camera worker returns GPU VRAM to **0 MiB** immediately after a video call ends (daemon idle PSS is 8.0 MB; see the post-CUDA RAM known gap in [bench/RESULTS.md](bench/RESULTS.md)).
 - **Offline File & Screen-Recording Processor (`Files` tab & `process-file` CLI)**
   - Clean audio/video recordings (`.wav`, `.mp3`, `.m4a`, `.flac`, `.mp4`, `.mkv`, `.webm`, `.mov`, `.avi`) using your active Broadcast effects.
   - Supports lossless `-c:v copy` video pass-through (`--no-video`) for ultra-fast voice cleanup on screen recordings, plus isolated GPU video effect rendering (`h264_nvenc` → `libx264` → `libopenh264` → `mpeg4`).
 - **Desktop UI & Always-On Service**
   - Frameless dark Electron UI modeled on NVIDIA Broadcast 2.3.0 (62px icon rail, audio meters, waveform preview, live camera stage, system tray), plus `nv-broadcast.service` so virtual devices stay alive after closing the window.
 
-## Benchmark Snapshot (Baseline vs Python vs Rust)
+## Benchmark Snapshot (Baseline vs Python (frozen 2026-12-06) vs Rust)
 
-Measured with the unified 7-suite harness on Linux (`--profile full --rust-release`, RTX CUDA) — **11 / 11 acceptance gates PASS**. See [bench/RESULTS.md](bench/RESULTS.md) for the complete 7-suite tables.
+Measured 2026-12-06 with the unified 7-suite harness on Linux (`--profile full --rust-release`, RTX CUDA; Python column = frozen 2026-12-06 reference) — **10 / 11 acceptance gates PASS** (post-CUDA-call idle RAM gate fails at 45.9 MB vs the ≤25 MB target; see Known gaps in [bench/RESULTS.md](bench/RESULTS.md)). See [bench/RESULTS.md](bench/RESULTS.md) for the complete 7-suite tables.
 
-| Metric | Baseline | Python | Rust | Result |
+| Metric | Baseline | Python (frozen 2026-12-06) | Rust | Result |
 | --- | ---: | ---: | ---: | --- |
-| Idle daemon RAM (PSS) | 0.0 MB | 99.0 MB | **3.0 MB** | **33x less RAM** |
-| Post-CUDA-call idle RAM / VRAM | 0.0 MB / 0 MiB | 1,342.6 MB / 88 MiB | **4.9 MB / 0 MiB** | **274x less RAM, 0 MiB leak** |
-| Active CPU video RAM (PSS) | 0.0 MB | 524.9 MB | **101.6 MB** | **5.2x less RAM** |
-| Audio 10 ms frame `p99` latency | 0.000 ms | 0.552 ms | **0.071 ms** | **7.8x lower (0 dropouts)** |
-| Audio `fan` Voice-SNR gain | 0.0 dB | +12.0 dB | **+14.8 dB** | **+2.8 dB better** |
-| CLI cold start (`--version` `p50`) | N/A | 803.1 ms | **1.1 ms** | **705x faster** |
-| Daemon cold boot to `READY` | N/A | 806.9 ms | **2.0 ms** | **396x faster** |
-| HTTP `GET /api/state` `p95` | N/A | 333.66 ms | **1.37 ms** | **244x lower `p95`** |
-| Idle background wakeups | 0.0 /s | 2.1 /s | **0.0 /s** | **Zero idle wakeups** |
-| 720p RTX CUDA `video_noise_removal` | 1000 fps | 31.2 fps | **48.0 fps** | **1.54x faster** |
-| 720p RTX CUDA `background_blur_quality` | 1000 fps | 57.5 fps | **31.9 fps** | **PASS (`>= 28 fps`)** |
+| Idle daemon RAM (PSS) | 0.0 MB | 117.7 MB | **8.0 MB** | **15x less RAM** |
+| Post-CUDA-call idle RAM / VRAM | 0.0 MB / 0 MiB | 1,292.1 MB / 0 MiB | **45.9 MB / 0 MiB** | **28x less, 0 MiB VRAM (gate FAIL vs ≤25 MB)** |
+| Active CPU video RAM (PSS) | 0.0 MB | 530.3 MB | **647.1 MB** | Worker RSS while active (reclaimed on exit) |
+| Audio 10 ms frame `p99` latency | 0.000 ms | 1.083 ms | **0.102 ms** | **10.6x lower (0 dropouts)** |
+| Audio `fan` Voice-SNR gain | 0.0 dB | +12.0 dB | **+12.1 dB** | **Parity** |
+| CLI cold start (`--version` `p50`) | N/A | 1,414.4 ms | **3.3 ms** | **429x faster** |
+| Daemon cold boot to `READY` | N/A | 1,399.5 ms | **14.9 ms** | **94x faster** |
+| HTTP `GET /api/state` `p95` | N/A | 553.56 ms | **1.88 ms** | **294x lower `p95`** |
+| Idle background wakeups | 0.0 /s | 2.0 /s | **0.0 /s** | **Zero idle wakeups** |
+| 720p RTX CUDA `video_noise_removal` | 1000 fps | 15.8 fps | **150.4 fps** | **9.5x faster** |
+| 720p RTX CUDA `background_blur_quality` | 1000 fps | 29.4 fps | **60.2 fps** | **PASS (`>= 28 fps`)** |
 | Reliability & anti-loop invariants | N/A | 5/5 | **5/5** | **100% PASS** |
 
 ## Repository & Module Documentation
@@ -50,9 +50,20 @@ Measured with the unified 7-suite harness on Linux (`--profile full --rust-relea
 | `nvb-camera-worker` | [rust/crates/nvb-camera-worker/README.md](rust/crates/nvb-camera-worker/README.md) | Isolated short-lived camera/video worker (`stream`, `hold`, `bench`, `process-video`) |
 | `nvb-daemon` | [rust/crates/nvb-daemon/README.md](rust/crates/nvb-daemon/README.md) | `axum` HTTP/SSE daemon with cached telemetry and worker supervision |
 | `nvb-cli` | [rust/crates/nvb-cli/README.md](rust/crates/nvb-cli/README.md) | Drop-in `clap` CLI (`doctor`, `status`, `devices`, `mic`, `speaker`, `camera`, `serve`, `process-file`, `bench`) |
-| **Python Backend** | [nv_broadcast/README.md](nv_broadcast/README.md) | Reference Python implementation, golden oracle, and `NVB_ENGINE=python` fallback |
+| **Frozen Python reference** | [bench/reference/README.md](bench/reference/README.md) | Final Python benchmark numbers (`bench/reference/python_reference.json`), replayed by the bench harness; the Python backend is no longer shipped |
+| **Offline dev tools** | `scripts/convert_face_mesh.py`, `bench/` | Face-mesh model conversion and the Python 3 bench harness (dev only, not runtime) |
 | **Electron UI** | [ui/README.md](ui/README.md) | Broadcast 2.3.0 frameless desktop UI and system tray (Bun-only) |
 | **Benchmark Suite** | [bench/README.md](bench/README.md) | Unified 7-suite Baseline vs Python vs Rust harness & [full results](bench/RESULTS.md) |
+
+## Upgrading from the Python engine
+
+The Python backend (and its `.venv`) is no longer searched for ONNX Runtime. If you have an NVIDIA GPU and want GPU camera effects (RVM CUDA segmentation), run once:
+
+```bash
+nv-broadcast download-models --runtime
+```
+
+This downloads the CUDA ONNX Runtime (~1–2 GB) into the provisioned runtime directory. Until then, GPU hosts fall back to the pure-Rust `fast_portrait` matte and `doctor` / `status` / `start` / the UI will tell you to run that command. Machines without an NVIDIA GPU are unaffected.
 
 ## Quick Start
 
@@ -64,11 +75,11 @@ cargo build --release -p nvb-cli -p nvb-daemon -p nvb-camera-worker
 cd ..
 ```
 
-`./nv-broadcast` automatically uses the Rust binaries when built. Set `NVB_ENGINE=python` at any time to fall back to the Python engine.
+`./nv-broadcast` uses the Rust binaries when built. The runtime is Rust-only — no Python interpreter, venv, or `requirements.txt` is needed. (If `NVB_ENGINE=python` is still set in your environment, the launcher prints one line saying the Python engine was removed and continues with Rust.)
 
-### 2. Optional Python GPU AI runtime & neural models
+### 2. Optional GPU AI runtime & neural models
 
-Required for ONNX Runtime CUDA shared libraries (`libonnxruntime.so*`), downloading `rvm_mobilenetv3_fp32.onnx`, or using the Python fallback:
+For ONNX Runtime CUDA shared libraries (`libonnxruntime.so*`) and `rvm_mobilenetv3_fp32.onnx`. Discovery order at runtime: `$ORT_DYLIB_PATH`, the provisioned runtime dir (`nvb-cli download-models --runtime`, see `rust/crates/nvb-core/src/runtime_wheels.rs`), `$LD_LIBRARY_PATH`, `ldconfig`, then system library dirs — no Python venv is searched at runtime:
 
 ```bash
 ./install-deps.sh --models
@@ -118,7 +129,7 @@ systemctl --user enable --now nv-broadcast.service
 # Clean both voice and active video effects
 ./nv-broadcast process-file recording.mp4 -o recording_fx.mp4
 
-# Instant rollback to Python backend if needed
+# Rust-only: NVB_ENGINE=python now just prints a notice and continues with Rust
 NVB_ENGINE=python ./nv-broadcast status
 ```
 
@@ -128,7 +139,7 @@ NVB_ENGINE=python ./nv-broadcast status
 # Rust workspace tests & Clippy
 (cd rust && cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings)
 
-# Python unit & contract tests
+# Bench-harness & CI-script tests (Python 3 needed only for the optional bench harness)
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 
 # UI Bun tests
@@ -140,7 +151,7 @@ python3 bench/run_suite.py --targets baseline,python,rust --suites all --profile
 
 ## CI/CD
 
-- **CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)):** Runs Python tests, Bun syntax & unit tests, Bun-only lockfile enforcement, `bash -n` + `shellcheck`, `ffmpeg`-backed Rust workspace tests, Clippy `-D warnings`, release builds, benchmark contract smoke checks, and uploads Linux x86_64 binaries.
+- **CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)):** Runs the Python bench-harness tests, Bun syntax & unit tests, Bun-only lockfile enforcement, `bash -n` + `shellcheck`, `ffmpeg`-backed Rust workspace tests, Clippy `-D warnings`, release builds, benchmark contract smoke checks (Python target replays the frozen reference), and uploads Linux x86_64 binaries.
 - **CD ([.github/workflows/release.yml](.github/workflows/release.yml)):** Triggered on `v*` tags (or manual `workflow_dispatch`); re-verifies all gates, builds `--locked --release` binaries, packages `nv-broadcast-<tag>-linux-x86_64.tar.gz` + `SHA256SUMS.txt`, and publishes a GitHub Release.
 
 ## License

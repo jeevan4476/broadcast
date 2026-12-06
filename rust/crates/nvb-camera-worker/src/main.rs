@@ -290,6 +290,24 @@ fn run_bench(in_dir: &Path, out_dir: &Path, backend: &str) -> Result<Value, Stri
     }))
 }
 
+/// If a CUDA-capable backend was requested but segmentation fell back to
+/// `fast_portrait` because no ONNX Runtime is installed on a GPU host, say
+/// how to fix it (the daemon also surfaces the shared hint via telemetry).
+fn warn_gpu_runtime_fallback(requested: &str, segmentation: &str) {
+    if segmentation != "fast_portrait" || !matches!(requested, "auto" | "rvm_cuda" | "onnx_cuda") {
+        return;
+    }
+    if nvb_video::find_onnxruntime_dylib().is_some() {
+        return;
+    }
+    let gpu = nvb_core::devices::probe_capabilities()["gpu"]["available"]
+        .as_bool()
+        .unwrap_or(false);
+    if let Some(hint) = nvb_core::doctor::cuda_runtime_hint(gpu, false) {
+        eprintln!("GPU segmentation unavailable (fast_portrait fallback). {hint}");
+    }
+}
+
 fn run_probe(backend: &str) -> Value {
     let pipe = VideoEffectsPipeline::new(backend);
     json!({
@@ -301,6 +319,7 @@ fn run_probe(backend: &str) -> Value {
 
 fn run_hold(backend: &str, width: usize, height: usize, frames: usize) -> Result<(), String> {
     let mut pipe = VideoEffectsPipeline::new(backend);
+    warn_gpu_runtime_fallback(backend, pipe.segmenter.backend_name);
     let cfg = CameraEffectsConfig::from_json_value(&json!({
         "effects": {"background_blur": {"enabled": true, "strength": 0.75, "mode": "quality"}}
     }));
@@ -441,6 +460,7 @@ fn run_stream(
     mjpeg: bool,
 ) -> Result<(), String> {
     let mut pipe = VideoEffectsPipeline::new(backend);
+    warn_gpu_runtime_fallback(backend, pipe.segmenter.backend_name);
     let frame_bytes = width * height * 3;
     let mut raw_buf = vec![0u8; frame_bytes];
 

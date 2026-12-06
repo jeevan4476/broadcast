@@ -1,6 +1,6 @@
 # `nvb-cli`
 
-Drop-in `clap 4` CLI (`nv-broadcast`) and symmetric benchmark driver (`1.1 ms` cold start vs `803 ms` in Python).
+Drop-in `clap 4` CLI (`nv-broadcast`) and symmetric benchmark driver. (Historical note: `--version` cold start was `1.1 ms` vs `803 ms` for the retired Python CLI; see `bench/RESULTS.md`.)
 
 ## Subcommands
 
@@ -34,7 +34,7 @@ nvb-cli bench reliability
 
 ## Launcher Integration
 
-The top-level `nv-broadcast` wrapper defaults to `nvb-cli` when built (`NVB_ENGINE=rust`), automatically forwarding `gui` and Python-only helper commands (`install-filter`, `install-deps`, `test-mic`, `v4l2`, `stop`) to Python. Set `NVB_ENGINE=python` to force the Python CLI for any command.
+The top-level `nv-broadcast` wrapper execs the Rust `nvb-cli` for every subcommand (including `gui`, `install-filter`, `install-deps`, `test-mic`, `v4l2`, `stop`). The runtime is Rust-only; `NVB_ENGINE=python` now prints a one-line notice that the Python engine was removed and continues with Rust. `gui --gtk` is kept as a hidden deprecated flag (warning printed, Electron UI launched) for script compatibility.
 
 ## Testing
 

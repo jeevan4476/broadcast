@@ -627,6 +627,24 @@ mod tests {
         assert!(devs[4].is_monitor);
         assert!(!devs[4].is_virtual);
     }
+
+    #[test]
+    fn pretty_audio_name_headphones_and_virtual() {
+        // Ported from Python test_pretty_audio_name_and_lazy_probe_avoids_gpu_imports
+        // (the headphones naming case; lazy-import aspect is Rust-structural).
+        assert_eq!(
+            pretty_audio_name("alsa_output.pci-0000_00_1f.3.HiFi__Headphones__sink"),
+            "Wired Headphones (3.5mm)"
+        );
+        assert_eq!(
+            pretty_audio_name("nv_broadcast_mic"),
+            "NVIDIA Broadcast (Microphone)"
+        );
+        assert_eq!(
+            pretty_audio_name("nv_broadcast_speakers"),
+            "NVIDIA Broadcast (Speakers)"
+        );
+    }
 }
 
 #[cfg(test)]

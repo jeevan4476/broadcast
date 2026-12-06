@@ -150,6 +150,31 @@ mod tests {
     }
 
     #[test]
+    fn on_demand_disabled_never_wakes_and_manual_upgrades_on_demand() {
+        // Ported from Python test_set_on_demand_runtime_toggle (disabled watcher must not wake)
+        // and test_manual_start_not_torn_down_by_idle_timeout (manual start while on-demand
+        // active upgrades to manual and ignores debounce).
+        let standby = CameraState::Standby;
+        assert_eq!(
+            standby.on_consumers_observed(3, true, false),
+            CameraState::Standby
+        );
+        assert_eq!(
+            CameraState::Off.on_consumers_observed(3, true, false),
+            CameraState::Off
+        );
+
+        let on_demand = CameraState::Standby.on_consumers_observed(1, false, true);
+        assert!(on_demand.is_on_demand_active());
+        let manual = on_demand.start_manual();
+        assert_eq!(manual, CameraState::ManualActive);
+        assert_eq!(
+            manual.on_consumers_observed(0, true, true),
+            CameraState::ManualActive
+        );
+    }
+
+    #[test]
     fn shutdown_always_reaches_off() {
         assert_eq!(CameraState::Standby.shutdown(), CameraState::Off);
         assert_eq!(CameraState::ManualActive.shutdown(), CameraState::Off);

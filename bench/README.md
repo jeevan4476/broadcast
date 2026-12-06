@@ -3,7 +3,7 @@
 Single shared harness comparing three targets on identical workloads:
 
 1. **`baseline` (No Broadcast):** Raw media passthrough and zero-process host baseline.
-2. **`python` (`nv_broadcast`):** Python daemon, `pyrnnoise`/SciPy DSP, OpenCV/MediaPipe/ORT video pipeline, and CLI.
+2. **`python` (frozen reference):** Final live Python numbers captured 2026-12-06 (`reference/python_reference.json`), replayed by `PythonReferenceAdapter`. The Python backend is no longer shipped; see [reference/README.md](reference/README.md).
 3. **`rust` (`nvb-*`):** Native Rust workspace (`nvb-core`, `nvb-audio`, `nvb-video`, `nvb-daemon`, `nvb-cli`, `nvb-camera-worker`).
 
 All runs execute in isolated temporary directories on ephemeral ports so an active `nv-broadcast.service` is never disturbed.
@@ -12,7 +12,7 @@ All runs execute in isolated temporary directories on ephemeral ports so an acti
 
 ```bash
 # Fast CI-safe comparison (~20-30s, synthetic fixtures, no hardware required)
-python3 bench/run_suite.py --targets baseline,python,rust --suites all --profile quick --rust-release
+python3 bench/run_suite.py --targets baseline,python,rust --suites all --profile quick --rust-release --python-reference bench/reference/python_reference.json  # default; system python3, no venv needed
 
 # Full local hardware capture (10,000 audio frames, 720p30 CUDA video, pw-top, nvidia-smi, post-CUDA reclaim)
 python3 bench/run_suite.py --targets baseline,python,rust --suites all --profile full --rust-release
@@ -24,22 +24,22 @@ python3 bench/run_suite.py --targets baseline,python,rust --suites audio_quality
 python3 bench/compare.py --before bench/results/<run_a>/report.json --after bench/results/<run_b>/report.json
 ```
 
-## Latest Full-Profile Results (11 / 11 Acceptance Gates PASS)
+## Latest Full-Profile Results (2026-12-06, 10 / 11 gates PASS — post-CUDA RAM gate fails at 45.9 MB, see RESULTS.md)
 
-Captured with `--profile full --rust-release` on Fedora Linux with RTX CUDA (`rvm_cuda`). See **[RESULTS.md](RESULTS.md)** for the complete 7-suite breakdown.
+Python column is the frozen 2026-12-06 reference (`reference/python_reference.json`); Rust/baseline are live from the 2026-12-06 full-profile run at git `a8ae227`. See **[RESULTS.md](RESULTS.md)** for the complete 7-suite breakdown and known gaps.
 
-| Acceptance Gate | Baseline | Python | Rust | Target | Status |
+| Acceptance Gate | Baseline | Python (frozen 2026-12-06) | Rust | Target | Status |
 | --- | ---: | ---: | ---: | --- | --- |
-| Idle daemon RAM (PSS) | 0.0 MB | 99.0 MB | **3.0 MB** | Rust <= 25 MB | **PASS** |
-| Post-CUDA-call idle RAM (PSS) | 0.0 MB | 1,342.6 MB | **4.9 MB** | Rust <= 25 MB (100% worker reclaim) | **PASS** |
-| Idle GPU VRAM / P-state | 0 MiB | 0 MiB (`P8`) | **0 MiB (`P8`)** | 0 MiB / `P8` | **PASS** |
-| Audio 10 ms frame latency (`p99`) | 0.000 ms | 0.552 ms | **0.071 ms** | Rust <= 0.500 ms (0 misses > 10 ms) | **PASS** |
-| Audio `fan` Voice-SNR gain vs raw | 0.0 dB | +12.0 dB | **+14.8 dB** | Within +/-1.5 dB of Python (or better) | **PASS** |
+| Idle daemon RAM (PSS) | 0.0 MB | 117.7 MB | **8.0 MB** | Rust <= 25 MB | **PASS** |
+| Post-CUDA-call idle RAM (PSS) | 0.0 MB | 1,292.1 MB | **45.9 MB** | Rust <= 25 MB (100% worker reclaim) | **FAIL** |
+| Idle GPU VRAM / P-state | 0 MiB | 0 MiB (`P8`) | **0 MiB** | 0 MiB / `P8` | **PASS** |
+| Audio 10 ms frame latency (`p99`) | 0.000 ms | 1.083 ms | **0.102 ms** | Rust <= 0.500 ms (0 misses > 10 ms) | **PASS** |
+| Audio `fan` Voice-SNR gain vs raw | 0.0 dB | +12.0 dB | **+12.1 dB** | Within +/-1.5 dB of Python (or better) | **PASS** |
 | Zero-speech AGC safety (`pure_noise`) | 0.0 dB | SAFE | **SAFE** | Never boosts pure noise (<= +0.5 dB) | **PASS** |
-| CLI cold start (`--version` `p50`) | N/A | 803.1 ms | **1.1 ms** | Rust <= 25.0 ms | **PASS** |
-| HTTP `/api/state` `p95` latency | N/A | 333.66 ms | **1.37 ms** | Rust <= 5.0 ms | **PASS** |
-| Idle background wakeups (ctxt/s) | 0.0 /s | 2.1 /s | **0.0 /s** | Rust <= 50 /s | **PASS** |
-| 720p video FPS (`background_blur_quality`) | 30.0 fps | 57.5 fps | **31.9 fps** | Rust >= 28.0 fps | **PASS** |
+| CLI cold start (`--version` `p50`) | N/A | 1,414.4 ms | **3.3 ms** | Rust <= 25.0 ms | **PASS** |
+| HTTP `/api/state` `p95` latency | N/A | 553.56 ms | **1.88 ms** | Rust <= 5.0 ms | **PASS** |
+| Idle background wakeups (ctxt/s) | 0.0 /s | 2.0 /s | **0.0 /s** | Rust <= 50 /s | **PASS** |
+| 720p video FPS (`background_blur_quality`) | 30.0 fps | 29.4 fps | **60.2 fps** | Rust >= 28.0 fps | **PASS** |
 | Reliability & anti-loop invariants | N/A | 5/5 | **5/5** | 100% checks passing | **PASS** |
 
 ## Suites Included
@@ -58,7 +58,8 @@ Captured with `--profile full --rust-release` on Fedora Linux with RTX CUDA (`rv
 
 - `run_suite.py` — Unified orchestrator (`--targets`, `--suites`, `--profile`, `--rust-release`, `--soak`, `--wav`)
 - `compare.py` — Regression checker diffing two `report.json` files
-- `adapters/` — Symmetric target adapters (`base.py`, `baseline_adapter.py`, `python_adapter.py`, `rust_adapter.py`)
+- `adapters/` — Target adapters (`base.py`, `baseline_adapter.py`, `python_reference_adapter.py`, `rust_adapter.py`)
+- `reference/` — Frozen final Python benchmark reference (`python_reference.json`) + README
 - `metrics/` — Audio, video, and Linux `/proc` + `nvidia-smi` + `pw-top` collectors
 - `reports/` — Markdown (`render_markdown.py`) and self-contained SVG HTML (`render_html.py`) renderers
 - `RESULTS.md` — Committed reference results from the full local hardware run

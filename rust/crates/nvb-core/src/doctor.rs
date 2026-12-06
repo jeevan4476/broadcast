@@ -8,6 +8,47 @@ use serde_json::{json, Value};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// How to install the CUDA ONNX Runtime when a GPU is present but no
+/// `libonnxruntime.so*` is discoverable (GPU segmentation would otherwise
+/// silently fall back to the pure-Rust `fast_portrait` matte). Single shared
+/// text used by doctor, daemon telemetry, camera worker, and CLI.
+pub const CUDA_RUNTIME_HINT: &str =
+    "Run: nv-broadcast download-models --runtime (downloads the CUDA ONNX Runtime, ~1-2 GB)";
+
+/// The hint applies only with an NVIDIA GPU present and no ONNX Runtime found.
+pub fn cuda_runtime_hint(gpu_available: bool, ort_found: bool) -> Option<&'static str> {
+    if gpu_available && !ort_found {
+        Some(CUDA_RUNTIME_HINT)
+    } else {
+        None
+    }
+}
+
+/// Pure selection for the doctor `neural_ai_runtime` check from injected probe
+/// results: `(ok, detail)`. `segmentation` is `None` when the camera worker
+/// probe itself was unavailable.
+pub fn neural_ai_runtime_check(
+    gpu_available: bool,
+    ort_found: bool,
+    segmentation: Option<&str>,
+) -> (bool, String) {
+    let video = match segmentation {
+        Some(seg) => format!("{seg} (verified)"),
+        None => "not verified (camera worker unavailable)".to_string(),
+    };
+    let ok = match segmentation {
+        None => false,
+        Some(seg) => seg == "rvm_cuda" || !gpu_available,
+    };
+    let mut detail =
+        format!("audio: deepfilternet3 (pure Rust, nnnoiseless fallback), segmentation: {video}");
+    if let Some(hint) = cuda_runtime_hint(gpu_available, ort_found) {
+        detail.push_str(". ");
+        detail.push_str(hint);
+    }
+    (ok, detail)
+}
+
 /// Ask the camera worker which backends really load (it is the only process that links
 /// ONNX Runtime). `None` if it is missing, fails or takes over 30 s.
 fn probe_camera_worker() -> Option<Value> {
@@ -133,30 +174,23 @@ pub fn run_doctor() -> Value {
     }
 
     let probe = probe_camera_worker();
-    let (status, video) = match &probe {
-        Some(p) => {
-            let seg = p["segmentation"].as_str().unwrap_or("fast_portrait");
-            if seg != "rvm_cuda" && gpu["available"].as_bool().unwrap_or(false) {
-                next_steps.push(
-                    "GPU effects unavailable: run `nvb-cli download-models --runtime` (about 1.5 GB)"
-                        .to_string(),
-                );
-                ("warn", format!("{seg} (verified)"))
-            } else {
-                ("ok", format!("{seg} (verified)"))
-            }
-        }
-        None => (
-            "warn",
-            "not verified (camera worker unavailable)".to_string(),
-        ),
-    };
+    let gpu_available = gpu["available"].as_bool().unwrap_or(false);
+    let ort_found = probe.as_ref().is_some_and(|p| {
+        p["onnxruntime"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+    });
+    let segmentation = probe
+        .as_ref()
+        .map(|p| p["segmentation"].as_str().unwrap_or("fast_portrait"));
+    let (ok, detail) = neural_ai_runtime_check(gpu_available, ort_found, segmentation);
+    if let Some(hint) = cuda_runtime_hint(gpu_available, ort_found) {
+        next_steps.push(format!("GPU effects unavailable: {hint}"));
+    }
     checks.push(json!({
         "name": "neural_ai_runtime",
-        "status": status,
-        "detail": format!(
-            "audio: deepfilternet3 (pure Rust, nnnoiseless fallback), segmentation: {video}"
-        ),
+        "status": if ok { "ok" } else { "warn" },
+        "detail": detail,
     }));
 
     json!({
@@ -203,4 +237,46 @@ pub fn format_doctor_text(report: &Value) -> String {
         }
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_without_ort_gets_download_hint() {
+        assert_eq!(
+            cuda_runtime_hint(true, false),
+            Some("Run: nv-broadcast download-models --runtime (downloads the CUDA ONNX Runtime, ~1-2 GB)")
+        );
+        let (ok, detail) = neural_ai_runtime_check(true, false, Some("fast_portrait"));
+        assert!(!ok);
+        assert!(detail.contains(CUDA_RUNTIME_HINT), "{detail}");
+        assert!(
+            detail.contains("segmentation: fast_portrait (verified)"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn gpu_with_ort_gets_no_hint() {
+        assert_eq!(cuda_runtime_hint(true, true), None);
+        let (ok, detail) = neural_ai_runtime_check(true, true, Some("rvm_cuda"));
+        assert!(ok);
+        assert!(!detail.contains("download-models"), "{detail}");
+        let (ok, detail) = neural_ai_runtime_check(true, true, Some("rvm_cpu"));
+        assert!(!ok, "non-CUDA segmentation on a GPU host still warns");
+        assert!(!detail.contains("download-models"), "{detail}");
+    }
+
+    #[test]
+    fn no_gpu_keeps_current_message_without_hint() {
+        assert_eq!(cuda_runtime_hint(false, false), None);
+        let (ok, detail) = neural_ai_runtime_check(false, false, Some("fast_portrait"));
+        assert!(ok);
+        assert_eq!(
+            detail,
+            "audio: deepfilternet3 (pure Rust, nnnoiseless fallback), segmentation: fast_portrait (verified)"
+        );
+    }
 }

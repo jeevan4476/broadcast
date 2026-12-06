@@ -187,4 +187,88 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn scans_synthetic_proc_dedup_symlink_and_missing_comm() {
+        // Ported from Python test_ondemand_camera.test_list_loopback_consumers_synthetic_proc:
+        // multiple FDs to same device dedup to one entry, missing comm -> "", querying via a
+        // symlink matches both direct and symlink-colliding consumers, custom excludes work.
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("nvb_proc_test_{nonce}"));
+        let dev = root.join("video10");
+        let dev_link = root.join("by-id-virtual-cam");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&dev, "").unwrap();
+        symlink(&dev, &dev_link).unwrap();
+        let proc_root = root.join("proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        let mk = |pid: u32, comm: Option<&str>| {
+            let fd = proc_root.join(pid.to_string()).join("fd");
+            fs::create_dir_all(&fd).unwrap();
+            if let Some(c) = comm {
+                fs::write(
+                    proc_root.join(pid.to_string()).join("comm"),
+                    format!("{c}\n"),
+                )
+                .unwrap();
+            }
+            fd
+        };
+        let own = 424200;
+        symlink(&dev, mk(own, Some("python3")).join("3")).unwrap();
+        let ext1 = own + 1;
+        let fd1 = mk(ext1, Some("Discord"));
+        symlink(&dev, fd1.join("4")).unwrap();
+        symlink(&dev, fd1.join("5")).unwrap();
+        let ext2 = own + 2;
+        symlink(&dev_link, mk(ext2, Some("chrome")).join("7")).unwrap();
+        let ext3 = own + 3;
+        symlink(&dev, mk(ext3, None).join("9")).unwrap();
+        let other = own + 4;
+        symlink("/dev/null", mk(other, Some("bash")).join("3")).unwrap();
+
+        let mut exclude = HashSet::from([own]);
+        let found = list_loopback_consumers(dev.to_str().unwrap(), Some(&exclude), &proc_root);
+        assert_eq!(
+            found,
+            vec![
+                LoopbackConsumer {
+                    pid: ext1,
+                    comm: "Discord".into()
+                },
+                LoopbackConsumer {
+                    pid: ext3,
+                    comm: String::new()
+                },
+            ]
+        );
+        let found_sym =
+            list_loopback_consumers(dev_link.to_str().unwrap(), Some(&exclude), &proc_root);
+        assert_eq!(
+            found_sym,
+            vec![
+                LoopbackConsumer {
+                    pid: ext1,
+                    comm: "Discord".into()
+                },
+                LoopbackConsumer {
+                    pid: ext2,
+                    comm: "chrome".into()
+                },
+                LoopbackConsumer {
+                    pid: ext3,
+                    comm: String::new()
+                },
+            ]
+        );
+        exclude.insert(ext1);
+        exclude.insert(ext3);
+        assert!(
+            list_loopback_consumers(dev.to_str().unwrap(), Some(&exclude), &proc_root).is_empty()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }

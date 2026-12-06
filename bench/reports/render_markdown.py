@@ -43,11 +43,28 @@ def _cell_for_target(suite_data: dict[str, Any] | None, getter: Any, fallback_pe
     return str(val)
 
 
+def _python_label(report: dict[str, Any]) -> str:
+    suites = report.get("suites", {}) or {}
+    caps = (report.get("target_capabilities") or {}).get("python") or {}
+    captured = caps.get("captured_at")
+    if not captured:
+        for s in suites.values():
+            py = (s or {}).get("python") or {}
+            if py.get("frozen") and py.get("captured_at"):
+                captured = py["captured_at"]
+                break
+    if captured:
+        date = str(captured)[:10]
+        return f"Python (frozen {date})"
+    return "Python"
+
+
 def render_markdown(report: dict[str, Any]) -> str:
     meta = report.get("meta", {})
     targets: list[str] = report.get("targets", [])
     suites: dict[str, dict[str, Any]] = report.get("suites", {})
     gates: list[dict[str, Any]] = report.get("gates", [])
+    py_label = _python_label(report)
 
     lines: list[str] = []
     lines.append("# Broadcast Linux — Unified Benchmark & Comparison Report")
@@ -79,7 +96,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     if gates:
         lines.append("## Target Acceptance Gates")
         lines.append("")
-        lines.append("| Gate | Baseline | Python | Rust | Target | Status |")
+        lines.append(f"| Gate | Baseline | {py_label} | Rust | Target | Status |")
         lines.append("| --- | ---: | ---: | ---: | --- | --- |")
         for g in gates:
             lines.append(
@@ -100,8 +117,8 @@ def render_markdown(report: dict[str, Any]) -> str:
         rs_status = (s1.get("rust") or {}).get("status", "—")
 
         lines.append(
-            "| Scenario | Baseline SNR / Voice-SNR | Python Voice-SNR Gain (Sil Atten) | "
-            "Rust Voice-SNR Gain (Sil Atten) | Python vs Rust Parity |"
+            f"| Scenario | Baseline SNR / Voice-SNR | {py_label} Voice-SNR Gain (Sil Atten) | "
+            f"Rust Voice-SNR Gain (Sil Atten) | {py_label} vs Rust Parity |"
         )
         lines.append("| --- | ---: | ---: | ---: | ---: |")
         audio_parity = (report.get("parity") or {}).get("audio_waveform") or {}
@@ -137,11 +154,16 @@ def render_markdown(report: dict[str, Any]) -> str:
                 else:
                     r_col = f"`{rs_status}`" if "rust" in targets else "—"
             par = audio_parity.get(name)
-            par_col = (
-                f"dRMS {par['rms_delta_db']:+.2f} dB, corr {par['max_cross_correlation']:.3f}"
-                if par
-                else "—"
-            )
+            if par:
+                par_col = f"dRMS {par['rms_delta_db']:+.2f} dB, corr {par['max_cross_correlation']:.3f}"
+            else:
+                am = ((report.get("parity") or {}).get("audio_metric") or {}).get(name)
+                if am and "delta_voice_snr_db_diff" in am:
+                    par_col = f"Δvoice-SNR {am['delta_voice_snr_db_diff']:+.2f} dB (metric)"
+                elif am and "rms_delta_db_diff" in am:
+                    par_col = f"ΔRMS {am['rms_delta_db_diff']:+.2f} dB (metric)"
+                else:
+                    par_col = "—"
             lines.append(f"| `{name}` | {b_col} | {p_col} | {r_col} | {par_col} |")
         if (s1.get("rust") or {}).get("peak_rss_mb"):
             lines.append("")
@@ -153,7 +175,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         s2 = suites["audio_latency"]
         lines.append("## Suite 2: Real-Time Audio Latency & Jitter (`audio_latency`, 10 ms budget)")
         lines.append("")
-        lines.append("| Workload | Metric | Baseline | Python | Rust |")
+        lines.append(f"| Workload | Metric | Baseline | {py_label} | Rust |")
         lines.append("| --- | --- | ---: | ---: | ---: |")
         for wname in ("noise_removal", "room_echo_removal", "studio_voice"):
             b_w = ((s2.get("baseline") or {}).get("workloads") or {}).get(wname)
@@ -196,7 +218,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         s3 = suites["memory"]
         lines.append("## Suite 3: Process-Tree RAM/PSS & GPU VRAM Lifecycle (`memory`)")
         lines.append("")
-        lines.append("| Lifecycle Checkpoint | Baseline (PSS / VRAM) | Python (PSS / RSS / VRAM) | Rust (PSS / VRAM) |")
+        lines.append(f"| Lifecycle Checkpoint | Baseline (PSS / VRAM) | {py_label} (PSS / RSS / VRAM) | Rust (PSS / VRAM) |")
         lines.append("| --- | ---: | ---: | ---: |")
         r_st = (s3.get("rust") or {}).get("status", "—")
         for cp in ("idle_standby", "active_audio_call", "active_video_cpu", "active_video_cuda", "post_call_idle"):
@@ -254,7 +276,7 @@ def render_markdown(report: dict[str, Any]) -> str:
                 lines.append(f"- **Rust Matte vs Synthetic GT:** IoU=`{rmm['iou']}`, MAE=`{rmm['mae']}`")
         if p_v.get("status") == "ok" or r_v.get("status") == "ok":
             lines.append("")
-        lines.append("| Effect | Baseline FPS | Python FPS (p50/p95 ms) | Rust FPS (p50/p95 ms) | Speedup | Rust Quality |")
+        lines.append(f"| Effect | Baseline FPS | {py_label} FPS (p50/p95 ms) | Rust FPS (p50/p95 ms) | Speedup | Rust Quality |")
         lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
         effect_names = list((p_v.get("effects") or r_v.get("effects") or b_v.get("effects") or {}).keys())
         for ename in effect_names:
@@ -288,7 +310,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         r5 = s5.get("rust") or {}
         lines.append("## Suite 5: Control Plane, CLI Startup & HTTP/SSE API (`api_cli`)")
         lines.append("")
-        lines.append("| Metric | Python | Rust | Speedup / Delta |")
+        lines.append(f"| Metric | {py_label} | Rust | Speedup / Delta |")
         lines.append("| --- | ---: | ---: | ---: |")
 
         p_cfg = p5.get("config_bench") or {}
@@ -374,7 +396,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         s6 = suites["system_impact"]
         lines.append("## Suite 6: Background System, Power & Idle Wakeup Overhead (`system_impact`)")
         lines.append("")
-        lines.append("| Metric | Baseline (No Broadcast) | Python (Idle Daemon) | Rust |")
+        lines.append(f"| Metric | Baseline (No Broadcast) | {py_label} (Idle Daemon) | Rust |")
         lines.append("| --- | ---: | ---: | ---: |")
         b6 = s6.get("baseline") or {}
         p6 = s6.get("python") or {}
@@ -406,7 +428,7 @@ def render_markdown(report: dict[str, Any]) -> str:
         p_checks = {c["name"]: c for c in (s7.get("python") or {}).get("checks", [])}
         r_checks = {c["name"]: c for c in (s7.get("rust") or {}).get("checks", [])}
         all_names = list(dict.fromkeys([*p_checks.keys(), *r_checks.keys()]))
-        lines.append("| Check | Baseline | Python | Rust |")
+        lines.append(f"| Check | Baseline | {py_label} | Rust |")
         lines.append("| --- | --- | --- | --- |")
         for cname in all_names:
             pc = p_checks.get(cname)

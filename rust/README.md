@@ -17,7 +17,7 @@ Native Rust backend for NVIDIA Broadcast (Linux), designed for **~3 MB idle RAM*
 
 1. **Process-isolated CUDA:** `nvb-daemon` never loads ONNX Runtime, CUDA, or cuDNN in-process. Active webcam sessions and offline video effects run inside short-lived `nvb-camera-worker` child processes so exiting returns system RAM to ~3–5 MB and GPU VRAM to 0 MiB.
 2. **Make invalid states unrepresentable:** `PhysicalDevice` vs `VirtualDevice` newtypes reject audio feedback loops at construction time, and `CameraState` encodes `Off` / `Standby` / `OnDemandActive` / `ManualActive` transitions deterministically.
-3. **Golden Python oracle fixtures:** `fixtures/*.json` pins config sanitization, conflict resolution, PCM16/RMS math, PipeWire port pairing, V4L2 mode selection, and HTTP API schemas against the Python reference implementation.
+3. **Frozen golden fixtures:** `fixtures/*.json` pins config sanitization, conflict resolution, PCM16/RMS math, PipeWire port pairing, V4L2 mode selection, and HTTP API schemas against the retired Python backend's golden outputs. They must not be regenerated (see `fixtures/README.md`).
 4. **Zero native SDK compile friction:** `ort` uses `load-dynamic` so CI and local builds compile in seconds without requiring CUDA/ORT C++ headers, while dynamically binding to local `libonnxruntime.so*` + CUDA/cuDNN libraries at runtime.
 
 ## Build & Test

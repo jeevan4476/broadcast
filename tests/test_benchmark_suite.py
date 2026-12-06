@@ -35,9 +35,10 @@ from bench.metrics.video_metrics import (
     compute_ssim,
     generate_synthetic_portrait,
 )
+from bench.adapters.python_reference_adapter import PythonReferenceAdapter
 from bench.reports.render_html import render_html
 from bench.reports.render_markdown import render_markdown
-from bench.run_suite import evaluate_gates, run_benchmark_suite
+from bench.run_suite import compute_cross_target_parity, evaluate_gates, run_benchmark_suite
 
 
 class TestAudioMetrics(unittest.TestCase):
@@ -141,6 +142,48 @@ class TestVideoAndSystemMetrics(unittest.TestCase):
         self.assertEqual(pct["max"], 100.0)
 
 
+class TestPythonReferenceAdapter(unittest.TestCase):
+    def test_loads_frozen_reference_and_marks_suites(self) -> None:
+        adapter = PythonReferenceAdapter()
+        self.assertEqual(adapter.name, "python")
+        caps = adapter.capabilities()
+        self.assertEqual(caps.get("target"), "python")
+        self.assertTrue(caps.get("frozen"))
+        audio = adapter.run_audio_quality([], Path("/tmp"), profile="quick")
+        self.assertTrue(audio.get("frozen"))
+        self.assertIn("captured_at", audio)
+        self.assertIn("fan", audio["scenarios"])
+        # Must not require live python wav paths
+        self.assertNotIn("wav_path", audio["scenarios"]["fan"])
+
+    def test_missing_reference_file_error_message(self) -> None:
+        with self.assertRaises(FileNotFoundError) as ctx:
+            PythonReferenceAdapter(Path("/nonexistent/python_reference.json"))
+        self.assertIn("python_reference.json", str(ctx.exception))
+        self.assertIn("frozen", str(ctx.exception).lower())
+
+    def test_gate_evaluation_using_frozen_data(self) -> None:
+        adapter = PythonReferenceAdapter()
+        suites = {
+            "audio_quality": {
+                "python": adapter.run_audio_quality([], Path("/tmp")),
+                "rust": {"status": "ok", "scenarios": {"fan": {"delta_voice_snr_db": 11.0, "delta_snr_db": 1.0}}},
+            },
+            "reliability": {
+                "python": adapter.run_reliability(),
+                "rust": adapter.run_reliability(),
+            },
+        }
+        parity = compute_cross_target_parity(suites)
+        self.assertIn("audio_metric", parity)
+        self.assertIn("fan", parity["audio_metric"])
+        self.assertIn("delta_voice_snr_db_diff", parity["audio_metric"]["fan"])
+        gates = evaluate_gates(suites)
+        fan_gate = [g for g in gates if "fan" in g["name"]][0]
+        # frozen python fan gain is present, gate compares rust vs it without crashing
+        self.assertIn("dB", fan_gate["python"])
+
+
 class TestRunnerReportsAndCompare(unittest.TestCase):
     def test_compare_reports_detects_regressions(self) -> None:
         before = {
@@ -206,7 +249,6 @@ class TestRunnerReportsAndCompare(unittest.TestCase):
                 selected_suites=["reliability", "audio_quality"],
                 profile="quick",
                 out_dir=out_dir,
-                python_bin=sys.executable,
                 render_html_report=True,
                 verbose=False,
             )
@@ -219,6 +261,7 @@ class TestRunnerReportsAndCompare(unittest.TestCase):
             loaded = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
             self.assertEqual(loaded["targets"], ["baseline", "python", "rust"])
             self.assertEqual(loaded["suites"]["reliability"]["python"]["status"], "ok")
+            self.assertTrue(loaded["suites"]["reliability"]["python"].get("frozen"))
             self.assertEqual(
                 loaded["suites"]["reliability"]["python"]["passed"],
                 loaded["suites"]["reliability"]["python"]["total"],
