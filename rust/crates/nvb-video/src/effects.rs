@@ -1138,6 +1138,18 @@ impl VideoEffectsPipeline {
     }
 
     pub fn process_frame(&mut self, input: &RgbFrame, cfg: &CameraEffectsConfig) -> RgbFrame {
+        self.process_frame_with_preview(input, cfg).0
+    }
+
+    /// Like [`Self::process_frame`], but also returns the split-preview
+    /// frame when `split_preview` is on. The split curtain is applied only
+    /// to that preview copy; the returned loopback frame is always the
+    /// fully processed frame.
+    pub fn process_frame_with_preview(
+        &mut self,
+        input: &RgbFrame,
+        cfg: &CameraEffectsConfig,
+    ) -> (RgbFrame, Option<RgbFrame>) {
         let mut work = if cfg.mirror {
             mirror_horizontal(input)
         } else {
@@ -1276,10 +1288,12 @@ impl VideoEffectsPipeline {
             apply_vignette(&mut work, cfg.vignette_strength, vcx, vcy);
         }
 
-        if let Some(raw) = raw_out {
-            render_split_frame(&raw, &mut work, cfg.split_position);
-        }
-        work
+        let preview = raw_out.map(|raw| {
+            let mut p = work.clone();
+            render_split_frame(&raw, &mut p, cfg.split_position);
+            p
+        });
+        (work, preview)
     }
 
     fn get_replacement_bg(
@@ -1563,6 +1577,58 @@ mod tests {
         assert_eq!(out.height, 180);
         assert_eq!(out.to_yuyv().len(), 320 * 180 * 2);
         assert_ne!(out.data, frame.data);
+    }
+
+    #[test]
+    fn split_preview_stays_out_of_loopback_frame() {
+        let (w, h) = (320usize, 180usize);
+        let mut frame = build_preset_background("office_blur", w, h);
+        // Distinct raw pattern so the raw half of a split frame is obvious.
+        for y in 0..h {
+            for x in 0..w {
+                let p = (y * w + x) * 3;
+                frame.data[p] = (x % 251) as u8;
+                frame.data[p + 1] = (y % 241) as u8;
+                frame.data[p + 2] = 77;
+            }
+        }
+        let mut pipe = VideoEffectsPipeline::new("fast_portrait");
+        let split_cfg = CameraEffectsConfig::from_json_value(&serde_json::json!({
+            "split_preview": true,
+            "split_position": 0.5,
+            "effects": {"background_blur": {"enabled": true, "strength": 0.9, "mode": "quality"}}
+        }));
+        let plain_cfg = CameraEffectsConfig::from_json_value(&serde_json::json!({
+            "split_preview": false,
+            "effects": {"background_blur": {"enabled": true, "strength": 0.9, "mode": "quality"}}
+        }));
+        let (loopback, preview) = pipe.process_frame_with_preview(&frame, &split_cfg);
+        let plain = pipe.process_frame(&frame, &plain_cfg);
+        // Loopback frame is bit-identical to the no-split processed frame:
+        // no green split line, no raw half leaked.
+        assert_eq!(loopback.data, plain.data);
+        let has_split_line = |f: &RgbFrame| {
+            (0..f.height).any(|y| {
+                let p = (y * f.width + f.width / 2) * 3;
+                f.data[p..p + 3] == [118, 185, 0]
+            })
+        };
+        assert!(!has_split_line(&loopback));
+        // Preview frame carries the split curtain.
+        let preview = preview.expect("split preview frame");
+        assert!(has_split_line(&preview));
+        let left_of_split = |f: &RgbFrame| {
+            let mut v = Vec::new();
+            for y in 0..f.height {
+                v.extend_from_slice(&f.data[y * f.width * 3..y * f.width * 3 + 30 * 3]);
+            }
+            v
+        };
+        assert_eq!(left_of_split(&preview), left_of_split(&frame));
+        assert_ne!(left_of_split(&loopback), left_of_split(&frame));
+        // Without split_preview there is no separate preview frame.
+        let (_, none_preview) = pipe.process_frame_with_preview(&frame, &plain_cfg);
+        assert!(none_preview.is_none());
     }
 
     #[test]

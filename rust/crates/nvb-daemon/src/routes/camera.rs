@@ -58,7 +58,7 @@ pub async fn get_stream_mjpeg(
     }
     let mut rx = st.preview.subscribe();
     let mut shutdown_rx = st.shutdown_receiver();
-    let (tx, out) = mpsc::channel::<Result<Bytes, Infallible>>(2);
+    let (tx, out) = mpsc::channel::<Result<Bytes, Infallible>>(1);
     tokio::spawn(async move {
         loop {
             if *shutdown_rx.borrow() {

@@ -510,8 +510,8 @@ fn run_stream(
             }
         }
         if let Some(frame) = RgbFrame::from_rgb_vec(width, height, raw_buf.clone()) {
-            let processed = pipe.process_frame(&frame, &cam_cfg);
-            preview.offer(&processed.data);
+            let (processed, preview_frame) = pipe.process_frame_with_preview(&frame, &cam_cfg);
+            preview.offer(preview_frame.as_ref().unwrap_or(&processed).data.as_slice());
             if stdin.write_all(&processed.to_yuyv()).is_err() {
                 break true;
             }
