@@ -791,10 +791,20 @@ fn run_process_video(
     let mut raw_buf = vec![0u8; frame_bytes];
     let mut idx = 0usize;
 
+    let debug_face = std::env::var_os("NVB_DEBUG_FACE").is_some();
     if let (Some(mut dec_out), Some(mut enc_in)) = (dec.stdout.take(), enc.stdin.take()) {
         while dec_out.read_exact(&mut raw_buf).is_ok() {
             if let Some(frame) = RgbFrame::from_rgb_vec(meta.width, meta.height, raw_buf.clone()) {
                 let processed = pipe.process_frame(&frame, &cam_cfg);
+                if debug_face {
+                    eprintln!(
+                        "FACE_FRAME idx={} lock={} tracker_cx={:.4} tracker_cy={:.4}",
+                        idx,
+                        u8::from(pipe.last_landmarks.is_some()),
+                        pipe.tracker.cx,
+                        pipe.tracker.cy
+                    );
+                }
                 if enc_in.write_all(&processed.data).is_err() {
                     break;
                 }
@@ -823,6 +833,14 @@ fn run_process_video(
         } else {
             err
         });
+    }
+    if debug_face {
+        eprintln!(
+            "FACE_STATS needed={} lock={} rate={:.4}",
+            pipe.face_needed_frames,
+            pipe.face_lock_frames,
+            pipe.face_lock_rate()
+        );
     }
     println!("PROGRESS 1.0000");
     let _ = std::io::stdout().flush();

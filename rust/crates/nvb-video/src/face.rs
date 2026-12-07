@@ -88,6 +88,14 @@ impl FaceLandmarks {
 
 pub trait FaceAnalyzer: Send {
     fn analyze(&mut self, frame: &RgbFrame) -> Option<FaceLandmarks>;
+    /// Analyse with the previous frame's alpha matte available for seeding.
+    fn analyze_with_alpha(
+        &mut self,
+        frame: &RgbFrame,
+        _alpha: Option<&[f32]>,
+    ) -> Option<FaceLandmarks> {
+        self.analyze(frame)
+    }
     /// `"onnx_face_mesh_cuda" | "onnx_face_mesh_cpu" | "ycbcr_skin_tracker"`
     fn backend_name(&self) -> &'static str;
 }
@@ -100,7 +108,14 @@ pub struct SkinFallback {
 
 impl FaceAnalyzer for SkinFallback {
     fn analyze(&mut self, frame: &RgbFrame) -> Option<FaceLandmarks> {
-        let bbox = self.tracker.detect_face(frame)?;
+        self.analyze_with_alpha(frame, None)
+    }
+    fn analyze_with_alpha(
+        &mut self,
+        frame: &RgbFrame,
+        alpha: Option<&[f32]>,
+    ) -> Option<FaceLandmarks> {
+        let bbox = self.tracker.detect_face_with_alpha(frame, alpha)?;
         Some(FaceLandmarks {
             pts: Vec::new(),
             bbox,
@@ -305,10 +320,202 @@ fn presence_probability(raw: f32, input: usize) -> f32 {
     }
 }
 
+/// YuNet face detector model file (optional registry entry).
+pub const YUNET_MODEL_FILE: &str = "face_detection_yunet_2023mar.onnx";
+/// YuNet fixed input side (letterboxed).
+pub const YUNET_INPUT: usize = 640;
+/// Minimum combined cls*obj score accepted as a face seed.
+pub const YUNET_MIN_SCORE: f32 = 0.5;
+
+/// One stride's raw YuNet outputs (cell-major): classification, objectness
+/// and bbox regression (`[dx, dy, log(w/stride), log(h/stride)]` per cell).
+#[derive(Clone, Copy)]
+pub struct YunetStride<'a> {
+    pub cls: &'a [f32],
+    pub obj: &'a [f32],
+    pub bbox: &'a [f32],
+}
+
+/// Decode the best-scoring YuNet anchor across strides and map it back
+/// through the letterbox into normalised frame coordinates.
+pub fn decode_yunet_face(
+    strides: &[(usize, YunetStride)],
+    src_w: usize,
+    src_h: usize,
+) -> Option<(FaceBox, f32)> {
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let scale = (YUNET_INPUT as f32 / src_w as f32).min(YUNET_INPUT as f32 / src_h as f32);
+    let nw = (src_w as f32 * scale).round().max(1.0);
+    let nh = (src_h as f32 * scale).round().max(1.0);
+    let pad_x = (YUNET_INPUT as f32 - nw) / 2.0;
+    let pad_y = (YUNET_INPUT as f32 - nh) / 2.0;
+    let mut best: Option<(f32, f32, f32, f32, f32)> = None;
+    for &(stride, s) in strides {
+        let f = YUNET_INPUT / stride;
+        let n = f * f;
+        if s.cls.len() < n || s.obj.len() < n || s.bbox.len() < n * 4 {
+            continue;
+        }
+        for i in 0..n {
+            let score = s.cls[i].clamp(0.0, 1.0) * s.obj[i].clamp(0.0, 1.0);
+            if score < YUNET_MIN_SCORE || best.is_some_and(|b| score <= b.0) {
+                continue;
+            }
+            let (gx, gy) = ((i % f) as f32, (i / f) as f32);
+            let b = &s.bbox[i * 4..i * 4 + 4];
+            let cx640 = (gx + b[0]) * stride as f32;
+            let cy640 = (gy + b[1]) * stride as f32;
+            let w640 = b[2].exp() * stride as f32;
+            let h640 = b[3].exp() * stride as f32;
+            best = Some((score, cx640, cy640, w640, h640));
+        }
+    }
+    let (score, cx640, cy640, w640, h640) = best?;
+    Some((
+        FaceBox {
+            cx: ((cx640 - pad_x) / scale / src_w as f32).clamp(0.0, 1.0),
+            cy: ((cy640 - pad_y) / scale / src_h as f32).clamp(0.0, 1.0),
+            w: (w640 / scale / src_w as f32).clamp(0.05, 0.45),
+            h: (h640 / scale / src_h as f32).clamp(0.07, 0.60),
+        },
+        score,
+    ))
+}
+
+/// ONNX YuNet detector (letterboxed 640x640, raw 0..255 RGB input). Used
+/// only to seed the landmark ROI while not tracking.
+pub struct YunetDetector {
+    session: Session,
+    input_name: String,
+    output_names: Vec<String>,
+    nchw_buf: Vec<f32>,
+}
+
+impl YunetDetector {
+    pub fn load(path: &Path, prefer_cuda: bool) -> Option<Self> {
+        let env = get_ort_env()?;
+        let build = |cuda: bool| -> Option<Session> {
+            let b = Session::builder(env).ok()?;
+            let mut b = if cuda {
+                b.with_execution_providers([ep::CUDA::default().build().error_on_failure()])
+                    .ok()?
+            } else {
+                b.with_intra_threads(2).ok()?
+            };
+            b.commit_from_file(path).ok()
+        };
+        let session = if prefer_cuda {
+            build(true).or_else(|| build(false))?
+        } else {
+            build(false)?
+        };
+        let input_name = session
+            .inputs()
+            .first()
+            .map(|i| i.name().to_string())
+            .unwrap_or_else(|| "input".to_string());
+        let output_names: Vec<String> = session
+            .outputs()
+            .iter()
+            .map(|o| o.name().to_string())
+            .collect();
+        Some(Self {
+            session,
+            input_name,
+            output_names,
+            nchw_buf: Vec::new(),
+        })
+    }
+
+    /// Best face box (slightly expanded, face-sized clamps) or `None`.
+    pub fn detect(&mut self, frame: &RgbFrame) -> Option<FaceBox> {
+        let (w, h) = (frame.width, frame.height);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let n = YUNET_INPUT;
+        let scale = (n as f32 / w as f32).min(n as f32 / h as f32);
+        let nw = ((w as f32 * scale).round() as usize).max(1).min(n);
+        let nh = ((h as f32 * scale).round() as usize).max(1).min(n);
+        let resized = crate::effects::resize_rgb_bilinear(frame, nw, nh);
+        let pad_x = (n - nw) / 2;
+        let pad_y = (n - nh) / 2;
+        self.nchw_buf.clear();
+        self.nchw_buf.resize(3 * n * n, 0.0);
+        for y in 0..nh {
+            for x in 0..nw {
+                let si = (y * nw + x) * 3;
+                let di = (pad_y + y) * n + (pad_x + x);
+                for c in 0..3 {
+                    self.nchw_buf[c * n * n + di] = f32::from(resized.data[si + c]);
+                }
+            }
+        }
+        let input = Tensor::from_array(([1usize, 3, n, n], self.nchw_buf.clone())).ok()?;
+        let outs = self
+            .session
+            .run(ort::inputs![self.input_name.as_str() => input])
+            .ok()?;
+        let mut by_stride: std::collections::HashMap<(usize, &str), Vec<f32>> =
+            std::collections::HashMap::new();
+        for (i, name) in self.output_names.iter().enumerate() {
+            let Some((kind, stride_s)) = name.split_once('_') else {
+                continue;
+            };
+            let Ok(stride) = stride_s.parse::<usize>() else {
+                continue;
+            };
+            if let Ok((_, data)) = outs[i].try_extract_tensor::<f32>() {
+                by_stride.insert((stride, kind), data.to_vec());
+            }
+        }
+        let cls_of = |s: usize| {
+            by_stride
+                .get(&(s, "cls"))
+                .map(|v| v.as_slice())
+                .unwrap_or(&[])
+        };
+        let obj_of = |s: usize| {
+            by_stride
+                .get(&(s, "obj"))
+                .map(|v| v.as_slice())
+                .unwrap_or(&[])
+        };
+        let bbox_of = |s: usize| {
+            by_stride
+                .get(&(s, "bbox"))
+                .map(|v| v.as_slice())
+                .unwrap_or(&[])
+        };
+        let strides: Vec<(usize, YunetStride)> = [8usize, 16, 32]
+            .iter()
+            .map(|&s| {
+                (
+                    s,
+                    YunetStride {
+                        cls: cls_of(s),
+                        obj: obj_of(s),
+                        bbox: bbox_of(s),
+                    },
+                )
+            })
+            .collect();
+        let (mut bbox, _score) = decode_yunet_face(&strides, w, h)?;
+        // Expand a little: YuNet boxes hug the inner face; the landmark
+        // crop wants forehead/chin context.
+        bbox.w = (bbox.w * 1.35).clamp(0.08, 0.42);
+        bbox.h = (bbox.h * 1.25).clamp(0.10, 0.55);
+        Some(bbox)
+    }
+}
+
 /// Landmark analyzer with ROI tracking and One-Euro smoothing.
 pub struct OnnxFaceMesh<R: LandmarkRunner> {
     runner: R,
     seed: SkinFallback,
+    detector: Option<YunetDetector>,
     roi: Option<Roi>,
     filters: Vec<[OneEuro; 2]>,
     dt: f32,
@@ -319,9 +526,17 @@ impl<R: LandmarkRunner> OnnxFaceMesh<R> {
         Self {
             runner,
             seed: SkinFallback::default(),
+            detector: None,
             roi: None,
             filters: Vec::new(),
             dt: 1.0 / 30.0,
+        }
+    }
+
+    pub fn with_runner_and_detector(runner: R, detector: Option<YunetDetector>) -> Self {
+        Self {
+            detector,
+            ..Self::with_runner(runner)
         }
     }
 
@@ -365,24 +580,102 @@ impl<R: LandmarkRunner> OnnxFaceMesh<R> {
     }
 }
 
+/// Maximum landmark attempts per frame while (re)seeding.
+pub const MAX_SEED_ATTEMPTS: usize = 3;
+
 impl<R: LandmarkRunner> FaceAnalyzer for OnnxFaceMesh<R> {
     fn analyze(&mut self, frame: &RgbFrame) -> Option<FaceLandmarks> {
+        self.analyze_with_alpha(frame, None)
+    }
+
+    fn analyze_with_alpha(
+        &mut self,
+        frame: &RgbFrame,
+        alpha: Option<&[f32]>,
+    ) -> Option<FaceLandmarks> {
         let (w, h) = (frame.width, frame.height);
         if w == 0 || h == 0 {
             return None;
         }
-        let roi = match self.roi {
-            Some(r) => r,
+        let input = self.runner.input_size();
+        let out = match self.roi {
+            Some(roi) => {
+                let crop = Self::crop(frame, &roi, input);
+                match self.runner.run(&crop) {
+                    Some(o) if o.score >= MIN_TRACK_SCORE && o.xyz.len() == NUM_LANDMARKS * 3 => {
+                        Some((o, roi))
+                    }
+                    _ => None,
+                }
+            }
             None => {
-                let seed = self.seed.analyze(frame)?;
-                Roi::from_bbox(&seed.bbox, w, h, 1.6)
+                // Retry ladder while not tracking: cluster seed at several
+                // scales, then the alpha-silhouette head region. Capped.
+                let mut candidates: Vec<Roi> = Vec::new();
+                let yunet = self.detector.as_mut().and_then(|d| d.detect(frame));
+                let seeds = self.seed.tracker.detect_face_candidates(frame, alpha, 2);
+                let seed = seeds.first().copied();
+                if let Some(yb) = &yunet {
+                    candidates.push(Roi::from_bbox(yb, w, h, 1.6));
+                    candidates.push(Roi::from_bbox(yb, w, h, 2.4));
+                } else if let Some(seed) = &seed {
+                    candidates.push(Roi::from_bbox(seed, w, h, 1.6));
+                    candidates.push(Roi::from_bbox(seed, w, h, 1.3));
+                }
+                if candidates.len() < MAX_SEED_ATTEMPTS {
+                    match alpha.and_then(|a| crate::effects::alpha_head_box(w, h, a)) {
+                        Some(head) => candidates.push(Roi::from_bbox(&head, w, h, 1.6)),
+                        None => {
+                            if let Some(second) = seeds.get(1) {
+                                candidates.push(Roi::from_bbox(second, w, h, 1.6));
+                            } else if let Some(seed) = &seed {
+                                candidates.push(Roi::from_bbox(seed, w, h, 2.0));
+                            }
+                        }
+                    }
+                }
+                if seed.is_none() && candidates.is_empty() {
+                    candidates.push(Roi {
+                        cx: 0.5 * w as f32,
+                        cy: 0.35 * h as f32,
+                        side: (0.55 * w as f32).max(0.7 * h as f32),
+                    });
+                }
+                candidates.truncate(MAX_SEED_ATTEMPTS);
+                let mut found = None;
+                let debug = std::env::var_os("NVB_DEBUG_FACE").is_some();
+                if debug {
+                    eprintln!(
+                        "FACE_SEED seed={:?} alpha={} candidates={}",
+                        seed,
+                        alpha.is_some(),
+                        candidates.len()
+                    );
+                }
+                for roi in candidates {
+                    let crop = Self::crop(frame, &roi, input);
+                    if debug {
+                        eprintln!(
+                            "FACE_CROP cx={:.1} cy={:.1} side={:.1}",
+                            roi.cx, roi.cy, roi.side
+                        );
+                    }
+                    if let Some(o) = self.runner.run(&crop) {
+                        if debug {
+                            eprintln!("FACE_SCORE {:.4}", o.score);
+                        }
+                        if o.score >= MIN_TRACK_SCORE && o.xyz.len() == NUM_LANDMARKS * 3 {
+                            found = Some((o, roi));
+                            break;
+                        }
+                    }
+                }
+                found
             }
         };
-        let input = self.runner.input_size();
-        let crop = Self::crop(frame, &roi, input);
-        let out = match self.runner.run(&crop) {
-            Some(o) if o.score >= MIN_TRACK_SCORE && o.xyz.len() == NUM_LANDMARKS * 3 => o,
-            _ => {
+        let (out, roi) = match out {
+            Some(pair) => pair,
+            None => {
                 self.lose_track();
                 return None;
             }
@@ -438,7 +731,8 @@ pub fn build_face_analyzer_in(pref: &str, dir: &Path) -> Box<dyn FaceAnalyzer> {
         if path.is_file() {
             let cuda = matches!(pref, "auto" | "onnx_cuda");
             if let Some(r) = OrtLandmarkRunner::load(&path, cuda) {
-                return Box::new(OnnxFaceMesh::with_runner(r));
+                let detector = YunetDetector::load(&dir.join(YUNET_MODEL_FILE), cuda);
+                return Box::new(OnnxFaceMesh::with_runner_and_detector(r, detector));
             }
         }
     }
@@ -502,6 +796,57 @@ mod tests {
         assert!(m.roi.is_none());
     }
 
+    struct SeqFake {
+        scores: Vec<f32>,
+        calls: usize,
+    }
+    impl LandmarkRunner for SeqFake {
+        fn run(&mut self, _crop: &[f32]) -> Option<LandmarkOutput> {
+            let score = self
+                .scores
+                .get(self.calls)
+                .copied()
+                .unwrap_or(*self.scores.last().unwrap_or(&0.0));
+            self.calls += 1;
+            let c = LANDMARK_INPUT as f32 / 2.0;
+            let mut xyz = Vec::new();
+            for i in 0..NUM_LANDMARKS {
+                let dx = match i {
+                    LEFT_IRIS_CENTER => -20.0,
+                    RIGHT_IRIS_CENTER => 20.0,
+                    _ => 0.0,
+                };
+                xyz.extend([c + dx, c, 0.0]);
+            }
+            Some(LandmarkOutput { xyz, score })
+        }
+        fn name(&self) -> &'static str {
+            "onnx_face_mesh_cpu"
+        }
+    }
+
+    #[test]
+    fn retry_ladder_succeeds_on_second_attempt() {
+        let mut m = OnnxFaceMesh::with_runner(SeqFake {
+            scores: vec![0.1, 0.99],
+            calls: 0,
+        });
+        let l = m.analyze(&orange(640, 480)).expect("second crop locks");
+        assert_eq!(l.pts.len(), NUM_LANDMARKS);
+        assert_eq!(m.runner.calls, 2);
+    }
+
+    #[test]
+    fn retry_ladder_stops_after_three_attempts() {
+        let mut m = OnnxFaceMesh::with_runner(SeqFake {
+            scores: vec![0.0],
+            calls: 0,
+        });
+        assert!(m.analyze(&orange(640, 480)).is_none());
+        assert_eq!(m.runner.calls, 3, "ladder must cap at 3 attempts per frame");
+        assert!(m.roi.is_none());
+    }
+
     #[test]
     fn landmarks_map_back_to_frame_and_expose_iris() {
         let mut m = OnnxFaceMesh::with_runner(Fake {
@@ -544,6 +889,52 @@ mod tests {
         assert!((presence_probability(0.0, 256) - 0.5).abs() < 1e-6);
         assert!(presence_probability(8.0, 256) > 0.99);
         assert_eq!(presence_probability(0.2, 192), 0.2);
+    }
+
+    #[test]
+    fn yunet_decode_maps_peak_cell_back_to_letterboxed_frame() {
+        // Stride-32 peak at grid (9,10) of a 20x20 map, bbox centre offset
+        // (+0.5,+0.5) cells, exp sizes 4x6 cells. For a 1280x720 source
+        // letterboxed into 640x640 (scale 0.5, pad_y 140):
+        //   cx=(9.5)*32=304 -> 304/0.5/1280 = 0.475
+        //   cy=(10.5)*32=336 -> (336-140)/0.5/720 = 0.544
+        //   w=4*32/0.5/1280=0.20, h=6*32/0.5/720=0.533
+        let mut cls32 = vec![0.0f32; 400];
+        let mut obj32 = vec![0.0f32; 400];
+        let mut bbox32 = vec![0.0f32; 400 * 4];
+        cls32[10 * 20 + 9] = 0.9;
+        obj32[10 * 20 + 9] = 0.9;
+        bbox32[(10 * 20 + 9) * 4..(10 * 20 + 9) * 4 + 4].copy_from_slice(&[
+            0.5,
+            0.5,
+            4.0f32.ln(),
+            6.0f32.ln(),
+        ]);
+        let empty8 = YunetStride {
+            cls: &[],
+            obj: &[],
+            bbox: &[],
+        };
+        let s32 = YunetStride {
+            cls: &cls32,
+            obj: &obj32,
+            bbox: &bbox32,
+        };
+        let (face, score) = decode_yunet_face(&[(8, empty8), (16, empty8), (32, s32)], 1280, 720)
+            .expect("peak decodes");
+        assert!((score - 0.81).abs() < 1e-5, "{score}");
+        assert!((face.cx - 0.475).abs() < 1e-4, "{}", face.cx);
+        assert!((face.cy - 0.5444).abs() < 1e-3, "{}", face.cy);
+        assert!((face.w - 0.20).abs() < 1e-4, "{}", face.w);
+        assert!((face.h - 0.5333).abs() < 1e-3, "{}", face.h);
+        // Below threshold everywhere -> None.
+        assert!(decode_yunet_face(&[(32, s32)], 1280, 720).is_some());
+        let zero = YunetStride {
+            cls: &cls32,
+            obj: &[0.0f32; 400],
+            bbox: &bbox32,
+        };
+        assert!(decode_yunet_face(&[(32, zero)], 1280, 720).is_none());
     }
 
     #[test]

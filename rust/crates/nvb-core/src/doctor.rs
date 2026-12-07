@@ -215,13 +215,29 @@ pub fn run_doctor() -> Value {
         "detail": detail,
     }));
 
-    let face_installed = crate::models::get_models_status_in(&crate::models::models_dir(), false)
+    let models_status = crate::models::get_models_status_in(&crate::models::models_dir(), false);
+    let face_installed = models_status
         .get("face_landmarks_with_iris")
         .is_some_and(|s| s.installed);
-    let (face_status, face_detail) = face_landmarks_check(face_installed);
+    let yunet_installed = models_status
+        .get("face_detection_yunet")
+        .is_some_and(|s| s.installed);
+    let (face_status, mut face_detail) = face_landmarks_check(face_installed);
+    let face_status = if yunet_installed {
+        face_status
+    } else {
+        face_detail
+            .push_str("; face_detection_yunet_2023mar.onnx missing (skin-cluster seed fallback)");
+        "warn"
+    };
     if !face_installed {
         next_steps.push(format!(
             "Face mesh model missing (optional): {FACE_LANDMARKS_HINT}"
+        ));
+    }
+    if !yunet_installed {
+        next_steps.push(format!(
+            "YuNet face detector missing (optional): {FACE_LANDMARKS_HINT}"
         ));
     }
     checks.push(json!({

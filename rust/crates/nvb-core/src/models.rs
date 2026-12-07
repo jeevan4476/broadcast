@@ -60,6 +60,15 @@ pub const MODEL_REGISTRY: &[ModelSpec] = &[
         expected_sha256: Some("9b656c6301b484b103e522ae70acb1443f9818f3c65fdb51265c83711fde09be"),
         optional: true,
     },
+    ModelSpec {
+        key: "face_detection_yunet",
+        filename: "face_detection_yunet_2023mar.onnx",
+        url: "https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+        purpose: "YuNet face detector seeding the face-mesh ROI on real backgrounds (optional; skin-cluster fallback otherwise)",
+        size_mb: 0.22,
+        expected_sha256: Some("8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"),
+        optional: true,
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,9 +213,27 @@ mod tests {
             Some("9b656c6301b484b103e522ae70acb1443f9818f3c65fdb51265c83711fde09be")
         );
         assert!(spec.optional, "face mesh must not fail download-models");
-        for other in MODEL_REGISTRY.iter().filter(|s| s.key != spec.key) {
+        for other in MODEL_REGISTRY
+            .iter()
+            .filter(|s| s.key != spec.key && s.key != "face_detection_yunet")
+        {
             assert!(!other.optional, "{} stays required", other.key);
         }
+    }
+
+    #[test]
+    fn face_detection_yunet_is_registered_as_optional_and_pinned() {
+        let spec = find_model_spec("face_detection_yunet").expect("yunet spec");
+        assert_eq!(spec.filename, "face_detection_yunet_2023mar.onnx");
+        assert_eq!(
+            spec.url,
+            "https://media.githubusercontent.com/media/opencv/opencv_zoo/48b10fa505aeb51fbd127fc60a5c660040e823b7/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+        );
+        assert_eq!(
+            spec.expected_sha256,
+            Some("8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4")
+        );
+        assert!(spec.optional, "yunet must not fail download-models");
     }
 
     #[test]
@@ -228,7 +255,7 @@ mod tests {
         assert!(!verify_file_sha256(&sample_path, "0000").unwrap());
 
         let status = get_models_status_in(&dir, true);
-        assert_eq!(status.len(), 4);
+        assert_eq!(status.len(), 5);
         assert!(status.contains_key("face_landmarks_with_iris"));
         assert!(!status["face_landmarks_with_iris"].installed);
         assert!(status["selfie_segmenter"].installed);

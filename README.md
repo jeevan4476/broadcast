@@ -85,7 +85,7 @@ For ONNX Runtime CUDA shared libraries (`libonnxruntime.so*`) and `rvm_mobilenet
 ./install-deps.sh --models
 ```
 
-The optional `face_landmarks_with_iris.onnx` face-mesh model (eye contact / landmark effects, with a skin-tracker fallback when absent) is downloaded and SHA-256-verified by the same `download-models` flow; the release asset itself is produced by maintainers with `scripts/convert_face_mesh.py`.
+The optional `face_landmarks_with_iris.onnx` face-mesh model (eye contact / landmark effects, with a skin-tracker fallback when absent) is downloaded and SHA-256-verified by the same `download-models` flow; the release asset itself is produced by maintainers with `scripts/convert_face_mesh.py`. The optional `face_detection_yunet_2023mar.onnx` YuNet detector (from `opencv/opencv_zoo`, pinned by commit and SHA-256) seeds face tracking on real backgrounds and is fetched by the same flow.
 
 ### 3. Electron desktop UI dependencies (Bun only)
 

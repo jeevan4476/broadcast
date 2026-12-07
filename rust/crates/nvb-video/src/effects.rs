@@ -283,24 +283,54 @@ impl Default for AutoFrameTracker {
 
 impl AutoFrameTracker {
     pub fn detect_face(&self, frame: &RgbFrame) -> Option<FaceBox> {
+        self.detect_face_with_alpha(frame, None)
+    }
+
+    /// Seed a face-sized box from the densest/compactest skin cluster on an
+    /// 80x45 sampling grid, instead of the global bbox of every skin pixel
+    /// (which saturates on normal rooms). When `alpha` (full-res matte from
+    /// the previous frame) is supplied, skin samples outside the foreground
+    /// silhouette are ignored.
+    pub fn detect_face_with_alpha(
+        &self,
+        frame: &RgbFrame,
+        alpha: Option<&[f32]>,
+    ) -> Option<FaceBox> {
+        self.skin_candidates(frame, alpha).into_iter().next()
+    }
+
+    /// Ranked face-like cluster candidates (best first); falls back to the
+    /// largest cluster (clamped face-sized) when nothing is face-like.
+    pub fn detect_face_candidates(
+        &self,
+        frame: &RgbFrame,
+        alpha: Option<&[f32]>,
+        max_n: usize,
+    ) -> Vec<FaceBox> {
+        self.skin_candidates(frame, alpha)
+            .into_iter()
+            .take(max_n)
+            .collect()
+    }
+
+    fn skin_candidates(&self, frame: &RgbFrame, alpha: Option<&[f32]>) -> Vec<FaceBox> {
         let w = frame.width;
         let h = frame.height;
         if w == 0 || h == 0 {
-            return None;
+            return Vec::new();
         }
         let step_x = (w / 80).max(1);
         let step_y = (h / 45).max(1);
-        let mut sum_x = 0.0_f32;
-        let mut sum_y = 0.0_f32;
-        let mut count = 0u32;
-        let (mut min_x, mut max_x) = (w, 0usize);
-        let (mut min_y, mut max_y) = (h, 0usize);
-
-        let mut y = 0usize;
-        while y < h {
+        let gw = w.div_ceil(step_x);
+        let gh = h.div_ceil(step_y);
+        let use_alpha = alpha.is_some_and(|a| a.len() == w * h);
+        let mut skin = vec![false; gw * gh];
+        let mut total = 0u32;
+        for gy in 0..gh {
+            let y = (gy * step_y).min(h - 1);
             let row = y * w * 3;
-            let mut x = 0usize;
-            while x < w {
+            for gx in 0..gw {
+                let x = (gx * step_x).min(w - 1);
                 let idx = row + x * 3;
                 let r = f32::from(frame.data[idx]);
                 let g = f32::from(frame.data[idx + 1]);
@@ -308,31 +338,99 @@ impl AutoFrameTracker {
                 let yy = 0.299 * r + 0.587 * g + 0.114 * b;
                 let cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b;
                 let cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b;
-                if yy > 60.0 && (77.0..=127.0).contains(&cb) && (133.0..=173.0).contains(&cr) {
-                    sum_x += x as f32;
-                    sum_y += y as f32;
-                    count += 1;
-                    min_x = min_x.min(x);
-                    max_x = max_x.max(x);
-                    min_y = min_y.min(y);
-                    max_y = max_y.max(y);
+                let is_skin =
+                    yy > 60.0 && (77.0..=127.0).contains(&cb) && (133.0..=173.0).contains(&cr);
+                let in_fg = !use_alpha || alpha.is_none_or(|a| a[y * w + x] > 0.45);
+                if is_skin && in_fg {
+                    skin[gy * gw + gx] = true;
+                    total += 1;
                 }
-                x += step_x;
             }
-            y += step_y;
         }
-
-        if count < 12 {
-            return None;
+        if total < 12 {
+            return Vec::new();
         }
-        let fw = ((max_x.saturating_sub(min_x) + step_x) as f32 / w as f32).clamp(0.10, 0.65);
-        let fh = ((max_y.saturating_sub(min_y) + step_y) as f32 / h as f32).clamp(0.12, 0.70);
-        Some(FaceBox {
-            cx: (sum_x / count as f32) / w as f32,
-            cy: (sum_y / count as f32) / h as f32,
-            w: fw,
-            h: fh,
-        })
+        // Connected components (4-connectivity), scored by how face-like
+        // they are: solid fill, pixel aspect near a face (~0.85), upper
+        // frame position, away from the extreme edges. Warm objects (wood,
+        // oranges) pass the skin test but fail these priors.
+        let mut seen = vec![false; gw * gh];
+        let mut scored: Vec<(f32, FaceBox)> = Vec::new();
+        let mut largest: Option<(usize, FaceBox)> = None;
+        for start in 0..gw * gh {
+            if seen[start] || !skin[start] {
+                continue;
+            }
+            let (mut count, mut sum_x, mut sum_y) = (0usize, 0.0_f32, 0.0_f32);
+            let (mut x0, mut x1, mut y0, mut y1) = (gw, 0usize, gh, 0usize);
+            let mut stack = vec![start];
+            seen[start] = true;
+            while let Some(cell) = stack.pop() {
+                let (cx, cy) = (cell % gw, cell / gw);
+                count += 1;
+                sum_x += cx as f32;
+                sum_y += cy as f32;
+                x0 = x0.min(cx);
+                x1 = x1.max(cx);
+                y0 = y0.min(cy);
+                y1 = y1.max(cy);
+                for (nx, ny) in [
+                    (cx.wrapping_sub(1), cy),
+                    (cx + 1, cy),
+                    (cx, cy.wrapping_sub(1)),
+                    (cx, cy + 1),
+                ] {
+                    if nx < gw && ny < gh {
+                        let n = ny * gw + nx;
+                        if skin[n] && !seen[n] {
+                            seen[n] = true;
+                            stack.push(n);
+                        }
+                    }
+                }
+            }
+            if count < 8 {
+                continue;
+            }
+            let bw = (x1 - x0 + 1) as f32;
+            let bh = (y1 - y0 + 1) as f32;
+            let fw = bw / gw as f32;
+            let fh = bh / gh as f32;
+            let bcx = (sum_x / count as f32 + 0.5) / gw as f32;
+            let bcy = (sum_y / count as f32 + 0.5) / gh as f32;
+            let bbox = FaceBox {
+                cx: bcx.clamp(0.05, 0.95),
+                cy: bcy.clamp(0.05, 0.95),
+                w: (((x1 - x0 + 1) as f32 * step_x as f32) / w as f32).clamp(0.08, 0.40),
+                h: (((y1 - y0 + 1) as f32 * step_y as f32) / h as f32).clamp(0.10, 0.50),
+            };
+            if largest.is_none_or(|l| count > l.0) {
+                largest = Some((count, bbox));
+            }
+            let face_sized =
+                (0.05..=0.45).contains(&fw) && (0.08..=0.60).contains(&fh) && bcy <= 0.80;
+            if !face_sized {
+                continue;
+            }
+            let fill = count as f32 / (bw * bh).max(1.0);
+            if fill < 0.25 {
+                continue;
+            }
+            let aspect_px = (bw * step_x as f32) / (bh * step_y as f32).max(1.0);
+            let aspect_bonus = (-(((aspect_px - 0.85) / 0.35).powi(2))).exp();
+            let upper_bonus = (1.0 - bcy.clamp(0.0, 1.0)).powf(1.5) * (bcy / 0.25).clamp(0.0, 1.0);
+            let x_bonus = 1.0 - (bcx - 0.5).abs();
+            let score = count as f32 * fill * fill * aspect_bonus * upper_bonus * x_bonus;
+            scored.push((score, bbox));
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut out: Vec<FaceBox> = scored.into_iter().map(|(_, b)| b).collect();
+        if out.is_empty() {
+            if let Some((_, bbox)) = largest {
+                out.push(bbox);
+            }
+        }
+        out
     }
 
     pub fn update(&mut self, face: Option<FaceBox>) -> (f32, f32) {
@@ -353,6 +451,37 @@ impl AutoFrameTracker {
         self.cy = self.cy.clamp(0.15, 0.85);
         (self.cx, self.cy)
     }
+}
+
+/// Face-sized box over the head region (upper part) of an alpha silhouette.
+pub fn alpha_head_box(width: usize, height: usize, alpha: &[f32]) -> Option<FaceBox> {
+    if width == 0 || height == 0 || alpha.len() != width * height {
+        return None;
+    }
+    let (mut x0, mut x1, mut y0, mut y1, mut count) = (width, 0usize, height, 0usize, 0usize);
+    for y in 0..height {
+        let row = &alpha[y * width..(y + 1) * width];
+        for (x, &a) in row.iter().enumerate() {
+            if a > 0.5 {
+                count += 1;
+                x0 = x0.min(x);
+                x1 = x1.max(x);
+                y0 = y0.min(y);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    if count < width * height / 50 {
+        return None;
+    }
+    let bw = (x1 - x0 + 1) as f32 / width as f32;
+    let bh = (y1 - y0 + 1) as f32 / height as f32;
+    Some(FaceBox {
+        cx: ((x0 + x1) as f32 * 0.5 + 0.5) / width as f32,
+        cy: (y0 as f32 + bh * 0.20 * height as f32) / height as f32,
+        w: (bw * 0.55).clamp(0.14, 0.42),
+        h: (bh * 0.42).clamp(0.16, 0.52),
+    })
 }
 
 static ORT_ENV: OnceLock<Option<Environment>> = OnceLock::new();
@@ -960,6 +1089,9 @@ pub struct VideoEffectsPipeline {
     pub analyzer: Box<dyn crate::face::FaceAnalyzer>,
     /// Landmarks from the most recent analysed frame (consumed by Auto Frame / Eye Contact).
     pub last_landmarks: Option<crate::face::FaceLandmarks>,
+    /// Frames where a face was needed vs. locked (debug/acceptance counter).
+    pub face_needed_frames: u64,
+    pub face_lock_frames: u64,
     prev_denoise: Option<Vec<u8>>,
     cached_bg_key: Option<(String, String, usize, usize)>,
     cached_bg: Option<RgbFrame>,
@@ -977,6 +1109,8 @@ impl VideoEffectsPipeline {
                 "auto"
             }),
             last_landmarks: None,
+            face_needed_frames: 0,
+            face_lock_frames: 0,
             prev_denoise: None,
             cached_bg_key: None,
             cached_bg: None,
@@ -987,10 +1121,20 @@ impl VideoEffectsPipeline {
     pub fn reset(&mut self) {
         self.segmenter.reset();
         self.last_landmarks = None;
+        self.face_needed_frames = 0;
+        self.face_lock_frames = 0;
         self.prev_denoise = None;
         self.cached_bg_key = None;
         self.cached_bg = None;
         self.last_alpha.clear();
+    }
+
+    pub fn face_lock_rate(&self) -> f64 {
+        if self.face_needed_frames == 0 {
+            0.0
+        } else {
+            self.face_lock_frames as f64 / self.face_needed_frames as f64
+        }
     }
 
     pub fn process_frame(&mut self, input: &RgbFrame, cfg: &CameraEffectsConfig) -> RgbFrame {
@@ -1018,10 +1162,21 @@ impl VideoEffectsPipeline {
             || (self.segmenter.backend_name == "fast_portrait"
                 && (cfg.blur_enabled || cfg.replace_enabled || cfg.remove_enabled));
         self.last_landmarks = if need_face {
-            self.analyzer.analyze(&work)
+            let prev_alpha_len = self.last_alpha.len();
+            let analyzer = &mut self.analyzer;
+            let prev_alpha = &self.last_alpha;
+            let alpha_arg =
+                (prev_alpha_len == work.width * work.height).then_some(prev_alpha.as_slice());
+            analyzer.analyze_with_alpha(&work, alpha_arg)
         } else {
             None
         };
+        if need_face {
+            self.face_needed_frames += 1;
+            if self.last_landmarks.is_some() {
+                self.face_lock_frames += 1;
+            }
+        }
         let mut face = self.last_landmarks.as_ref().map(|l| l.tracking_box());
         let (mut fcx, mut fcy) = self.tracker.update(face);
 
@@ -1456,6 +1611,47 @@ mod tests {
         }
         assert!((pipe.tracker.cx - 0.3).abs() < 0.05, "{}", pipe.tracker.cx);
         assert!((pipe.tracker.cy - 0.4).abs() < 0.05, "{}", pipe.tracker.cy);
+    }
+
+    #[test]
+    fn detect_face_ignores_skin_wall_and_finds_face_blob() {
+        // Large skin-coloured wall on the right + scattered skin flecks,
+        // plus a small compact face blob upper-left.
+        let (w, h) = (640usize, 360usize);
+        let mut frame = RgbFrame::new(w, h);
+        for p in frame.data.as_chunks_mut::<3>().0.iter_mut() {
+            p.copy_from_slice(&[205, 205, 205]);
+        }
+        let paint = |frame: &mut RgbFrame, x0: usize, x1: usize, y0: usize, y1: usize| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = (y * w + x) * 3;
+                    frame.data[p..p + 3].copy_from_slice(&[224, 172, 140]);
+                }
+            }
+        };
+        paint(&mut frame, 420, 640, 0, 360);
+        paint(&mut frame, 100, 190, 55, 160);
+        for (x, y) in [(30, 320), (300, 330), (250, 40), (580, 200)] {
+            paint(&mut frame, x, x + 6, y, y + 6);
+        }
+        let tracker = AutoFrameTracker::default();
+        let seed = tracker.detect_face(&frame).expect("face seed");
+        assert!(
+            (seed.cx - 145.0 / 640.0).abs() < 0.06,
+            "seed cx {} not on face blob",
+            seed.cx
+        );
+        assert!(
+            (seed.cy - 107.0 / 360.0).abs() < 0.08,
+            "seed cy {} not on face blob",
+            seed.cy
+        );
+        assert!(
+            seed.w <= 0.40 && seed.h <= 0.50,
+            "seed not face-sized: {seed:?}"
+        );
+        assert!(seed.w >= 0.08 && seed.h >= 0.10, "seed too small: {seed:?}");
     }
 
     #[test]
