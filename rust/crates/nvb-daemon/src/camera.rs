@@ -2,7 +2,7 @@
 //! standby picture on the virtual camera and wakes the webcam when an app opens it.
 
 use std::env;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -36,10 +36,12 @@ struct Worker {
     child: Child,
     log: Arc<Mutex<WorkerLog>>,
     threads: Vec<JoinHandle<()>>,
+    stdin: Option<std::process::ChildStdin>,
 }
 
 impl Worker {
     fn kill(mut self) {
+        self.stdin.take();
         let _ = self.child.kill();
         let _ = self.child.wait();
         // The exit closes the pipes, so the readers return promptly.
@@ -88,7 +90,12 @@ fn is_real_worker(bin: &Path) -> bool {
 fn spawn_worker(bin: &Path, args: &[String], preview: Option<PreviewTx>) -> Result<Worker, String> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
-        .stdin(Stdio::null())
+        // Stream mode reads pushed camera configs (NDJSON) from stdin.
+        .stdin(if preview.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped())
         .stdout(if preview.is_some() {
             Stdio::piped()
@@ -143,10 +150,12 @@ fn spawn_worker(bin: &Path, args: &[String], preview: Option<PreviewTx>) -> Resu
             tx.send_replace(None);
         }));
     }
+    let stdin = child.stdin.take();
     Ok(Worker {
         child,
         log,
         threads,
+        stdin,
     })
 }
 
@@ -175,6 +184,15 @@ fn telemetry_error(last_error: &str, runtime_hint: &str) -> String {
     } else {
         last_error.to_string()
     }
+}
+
+/// Serialise the camera section as one NDJSON line for the worker's stdin.
+fn camera_config_line(cfg: &BroadcastConfig) -> String {
+    let mut line = serde_json::to_value(&cfg.camera)
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    line.push('\n');
+    line
 }
 
 /// Settings that require a new worker process when they change.
@@ -409,6 +427,17 @@ impl CameraController {
         self.keep_standby = false;
         self.kill_worker();
         self.state = self.state.shutdown();
+    }
+
+    /// Push the current camera config to the running worker instantly
+    /// (NDJSON line on its stdin). No-op when no stream worker is running.
+    pub fn push_camera_config(&mut self, cfg: &BroadcastConfig) {
+        if let Some(w) = self.worker.as_mut() {
+            if let Some(stdin) = w.stdin.as_mut() {
+                let _ = stdin.write_all(camera_config_line(cfg).as_bytes());
+                let _ = stdin.flush();
+            }
+        }
     }
 
     /// Restart the webcam worker if a setting it only reads at start-up changed.
@@ -655,6 +684,19 @@ mod tests {
         );
         assert_eq!(telemetry_error("webcam gone", ""), "webcam gone");
         assert_eq!(telemetry_error("", ""), "");
+    }
+
+    #[test]
+    fn camera_config_line_is_newline_delimited_camera_json() {
+        let mut cfg = BroadcastConfig::default();
+        cfg.camera.mirror = true;
+        cfg.camera.split_position = 0.25;
+        let line = camera_config_line(&cfg);
+        assert!(line.ends_with('\n'));
+        assert_eq!(line.matches('\n').count(), 1);
+        let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(v["mirror"], true);
+        assert_eq!(v["split_position"], 0.25);
     }
 
     #[test]

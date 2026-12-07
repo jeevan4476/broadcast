@@ -703,6 +703,9 @@ async fn post_effect(
         let _ = cfg.save_to_path(&st.config_path);
         (r, cfg.clone())
     };
+    if let Ok(mut cam) = st.camera.lock() {
+        cam.push_camera_config(&cfg_clone);
+    }
 
     Json(PostEffectResponse {
         ok: res.errors.is_empty(),
@@ -1048,6 +1051,7 @@ async fn post_camera_config(
     };
     if let Ok(mut cam) = st.camera.lock() {
         cam.apply_config(&cfg_clone);
+        cam.push_camera_config(&cfg_clone);
     }
     Json(json!({"ok": true, "config": cfg_clone})).into_response()
 }

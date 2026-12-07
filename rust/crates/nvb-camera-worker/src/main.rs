@@ -5,10 +5,11 @@
 //! the worker exits.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::{parent_id, CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
@@ -96,6 +97,43 @@ enum WorkerCmd {
         #[arg(long, default_value = "auto")]
         backend: String,
     },
+}
+
+type SharedCamCfg = Arc<RwLock<CameraEffectsConfig>>;
+
+/// Apply newline-delimited camera-config JSON lines (pushed by the daemon
+/// on stdin) into the shared config. Invalid lines are skipped.
+fn apply_config_lines<R: BufRead>(reader: R, shared: &SharedCamCfg) {
+    for line in reader.lines().map_while(Result::ok) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(&line) {
+            if let Ok(mut w) = shared.write() {
+                *w = CameraEffectsConfig::from_json_value(&val);
+            }
+        }
+    }
+}
+
+/// Spawn the stdin config reader thread (daemon pushes configs instantly;
+/// a slow file-mtime fallback in the stream loop covers external edits).
+fn spawn_config_reader(shared: SharedCamCfg) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        apply_config_lines(BufReader::new(std::io::stdin()), &shared);
+    })
+}
+
+fn load_cam_cfg(config_path: Option<&Path>) -> CameraEffectsConfig {
+    match config_path {
+        Some(cp) => {
+            let bc = BroadcastConfig::load_from_path(cp);
+            serde_json::to_value(&bc.camera)
+                .map(|v| CameraEffectsConfig::from_json_value(&v))
+                .unwrap_or_default()
+        }
+        None => CameraEffectsConfig::default(),
+    }
 }
 
 fn read_self_rss_kb() -> u64 {
@@ -491,8 +529,13 @@ fn run_stream(
 
     // Preview frames go to stdout (unused otherwise in stream mode); daemon reads them.
     let mut preview = preview::PreviewSender::spawn(std::io::stdout(), width, height);
-    let mut last_cfg_poll: Option<Instant> = None;
-    let mut cam_cfg = CameraEffectsConfig::default();
+    // Instant config pushes from the daemon arrive on stdin; the file is
+    // only a 1 s mtime fallback for edits made outside the daemon.
+    let shared_cfg: SharedCamCfg = Arc::new(RwLock::new(load_cam_cfg(config_path)));
+    let _config_reader = spawn_config_reader(Arc::clone(&shared_cfg));
+    let mut last_cfg_check = Instant::now();
+    let mut last_mtime =
+        config_path.and_then(|cp| fs::metadata(cp).ok().and_then(|m| m.modified().ok()));
     let mut window = Instant::now();
     let mut frames = 0u32;
     let daemon = parent_id();
@@ -501,14 +544,19 @@ fn run_stream(
             break true;
         }
         if let Some(cp) = config_path {
-            if last_cfg_poll.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
-                last_cfg_poll = Some(Instant::now());
-                let bc = BroadcastConfig::load_from_path(cp);
-                if let Ok(val) = serde_json::to_value(&bc.camera) {
-                    cam_cfg = CameraEffectsConfig::from_json_value(&val);
+            if last_cfg_check.elapsed() >= Duration::from_secs(1) {
+                last_cfg_check = Instant::now();
+                if let Ok(mtime) = fs::metadata(cp).and_then(|m| m.modified()) {
+                    if last_mtime != Some(mtime) {
+                        last_mtime = Some(mtime);
+                        if let Ok(mut w) = shared_cfg.write() {
+                            *w = load_cam_cfg(config_path);
+                        }
+                    }
                 }
             }
         }
+        let cam_cfg = shared_cfg.read().map(|g| g.clone()).unwrap_or_default();
         if let Some(frame) = RgbFrame::from_rgb_vec(width, height, raw_buf.clone()) {
             let (processed, preview_frame) = pipe.process_frame_with_preview(&frame, &cam_cfg);
             preview.offer(preview_frame.as_ref().unwrap_or(&processed).data.as_slice());
@@ -928,6 +976,20 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_lines_update_shared_config_and_skip_garbage() {
+        use std::sync::RwLock;
+        let shared = std::sync::Arc::new(RwLock::new(CameraEffectsConfig::default()));
+        let input = std::io::Cursor::new(
+            "{\"mirror\":true}\nnot json\n{\"effects\":{\"background_blur\":{\"enabled\":true,\"strength\":0.3}}}\n",
+        );
+        apply_config_lines(std::io::BufReader::new(input), &shared);
+        let cfg = shared.read().unwrap().clone();
+        assert!(!cfg.mirror, "last valid line replaces the whole config");
+        assert!(cfg.blur_enabled);
+        assert!((cfg.blur_strength - 0.3).abs() < 1e-6);
+    }
 
     #[test]
     fn parses_ffprobe_metadata() {

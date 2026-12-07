@@ -556,6 +556,13 @@
     const handle = $("split-handle");
     const stage = $("camera-stage");
     let dragging = false;
+    const postSplit = (pos) => {
+      appState.config.camera.split_position = pos;
+      apiPost("/api/camera/config", { split_position: pos });
+    };
+    const throttle = window.NvbThrottle
+      ? window.NvbThrottle.createPostThrottle(postSplit, 50)
+      : { push: postSplit, flush: () => {} };
     handle.addEventListener("mousedown", (e) => {
       e.preventDefault();
       dragging = true;
@@ -565,11 +572,12 @@
       const rect = stage.getBoundingClientRect();
       const pos = Math.max(0.08, Math.min(0.92, (e.clientX - rect.left) / Math.max(1, rect.width)));
       handle.style.left = `${Math.round(pos * 100)}%`;
-      appState.config.camera.split_position = pos;
-      apiPost("/api/camera/config", { split_position: pos });
+      throttle.push(pos);
     });
     window.addEventListener("mouseup", () => {
+      if (!dragging) return;
       dragging = false;
+      throttle.flush();
     });
   }
 
