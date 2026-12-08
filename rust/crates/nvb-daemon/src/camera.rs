@@ -226,6 +226,9 @@ pub struct CameraController {
     consumer_ticks: u32,
     idle_since: Option<Instant>,
     retry_at: Option<Instant>,
+    /// External consumers as of the last monitor tick. Telemetry (polled
+    /// at 80 ms over SSE) reads this cache instead of scanning /proc.
+    cached_consumers: Vec<CameraConsumer>,
 }
 
 impl CameraController {
@@ -245,6 +248,7 @@ impl CameraController {
             consumer_ticks: 0,
             idle_since: None,
             retry_at: None,
+            cached_consumers: Vec::new(),
         }
     }
 
@@ -475,6 +479,9 @@ impl CameraController {
 
     /// Periodic supervision: notice dead workers and wake/release the webcam on demand.
     pub fn tick(&mut self, cfg: &BroadcastConfig) {
+        // Refresh the consumer cache once per monitor tick; telemetry()
+        // (80 ms SSE) reads the cache instead of rescanning /proc.
+        self.cached_consumers = self.consumers();
         let died = match self.worker.as_mut() {
             Some(w) => w.child.try_wait().ok().flatten(),
             None => None,
@@ -505,7 +512,7 @@ impl CameraController {
             self.enter_standby(cfg);
             return;
         }
-        let count = self.consumers().len();
+        let count = self.cached_consumers.len();
         self.consumer_ticks = if count > 0 {
             self.consumer_ticks.saturating_add(1)
         } else {
@@ -561,7 +568,7 @@ impl CameraController {
             on_demand: cfg.camera.on_demand,
             idle_timeout_sec: cfg.camera.idle_timeout_sec,
             on_demand_active: self.state.is_on_demand_active(),
-            external_consumers: self.consumers(),
+            external_consumers: self.cached_consumers.clone(),
             standby_active: self.state.is_standby(),
         }
     }
@@ -689,6 +696,21 @@ mod tests {
         );
         assert_eq!(telemetry_error("webcam gone", ""), "webcam gone");
         assert_eq!(telemetry_error("", ""), "");
+    }
+
+    #[test]
+    fn telemetry_reads_cached_consumers_without_rescanning() {
+        let mut cam = CameraController::new(watch::channel(None).0, PathBuf::from("/nonexistent"));
+        // No active output device exists, so a live scan would return [].
+        // Telemetry must serve the tick-refreshed cache instead.
+        cam.cached_consumers = vec![CameraConsumer {
+            pid: 4242,
+            comm: "firefox".to_string(),
+        }];
+        let t = cam.telemetry(&BroadcastConfig::default());
+        assert_eq!(t.external_consumers.len(), 1);
+        assert_eq!(t.external_consumers[0].pid, 4242);
+        assert_eq!(t.external_consumers[0].comm, "firefox");
     }
 
     #[test]

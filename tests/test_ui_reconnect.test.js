@@ -123,3 +123,13 @@ describe("single-flight reconnect loop", () => {
     expect(loop.isRunning()).toBe(false);
   });
 });
+
+describe("reconnect preview state", () => {
+  test("renderer reads camera.running from telemetry, not config", () => {
+    const fs = require("fs");
+    const path = require("path");
+    const src = fs.readFileSync(path.join(__dirname, "..", "ui", "renderer.js"), "utf8");
+    expect(src).toContain("fresh.telemetry?.camera?.running");
+    expect(src).not.toContain("fresh.config?.camera?.running");
+  });
+});

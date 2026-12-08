@@ -832,6 +832,13 @@ fn repo_root() -> PathBuf {
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
 }
 
+/// Bundled Electron binary for the UI (`ui/node_modules/.bin/electron`).
+/// Never resolved through `bunx`, which would walk up to a foreign
+/// `node_modules` or download an unpinned package.
+fn electron_bin(ui: &Path) -> PathBuf {
+    ui.join("node_modules").join(".bin").join("electron")
+}
+
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 extern "C" fn on_stop_signal(_: libc::c_int) {
@@ -1392,8 +1399,17 @@ fn main() -> ExitCode {
                 eprintln!("ui/main.js not found at {}", ui.display());
                 return ExitCode::FAILURE;
             }
-            let mut c = Command::new("bunx");
-            c.args(["electron", &ui.to_string_lossy(), &format!("--tab={tab}")])
+            let electron = electron_bin(&ui);
+            if !electron.is_file() {
+                eprintln!(
+                    "Electron not installed at {}.\nrun: cd ui && bun install",
+                    electron.display()
+                );
+                return ExitCode::FAILURE;
+            }
+            let mut c = Command::new(&electron);
+            c.arg(&ui)
+                .arg(format!("--tab={tab}"))
                 .env("NVB_INITIAL_TAB", &tab)
                 .current_dir(&ui);
             {
@@ -1403,7 +1419,10 @@ fn main() -> ExitCode {
             match c.status() {
                 Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
                 Err(e) => {
-                    eprintln!("failed to launch bunx electron: {e}");
+                    eprintln!(
+                        "failed to launch bundled Electron {}: {e}",
+                        electron.display()
+                    );
                     ExitCode::FAILURE
                 }
             }
@@ -1507,6 +1526,14 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     const CLI_ORACLE: &str = include_str!("../../../fixtures/cli_flags_oracle.json");
+
+    #[test]
+    fn electron_bin_resolves_bundled_binary() {
+        assert_eq!(
+            electron_bin(Path::new("/repo/ui")),
+            Path::new("/repo/ui/node_modules/.bin/electron")
+        );
+    }
 
     /// Every subcommand/flag of the Python CLI (extracted from argparse) parses.
     #[test]

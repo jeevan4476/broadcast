@@ -79,7 +79,7 @@
       delete img.dataset.live;
       img.removeAttribute("src");
     }
-    syncCameraPreview(Boolean(fresh.config?.camera?.running));
+    syncCameraPreview(Boolean(fresh.telemetry?.camera?.running));
     connectEvents();
   }
 
