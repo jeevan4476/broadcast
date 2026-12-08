@@ -408,6 +408,11 @@ impl CameraController {
         }
     }
 
+    /// Whether the camera is in standby (drives the monitor poll interval).
+    pub fn is_standby(&self) -> bool {
+        self.state.is_standby()
+    }
+
     /// The virtual camera currently showing the standby picture.
     pub fn standby_output(&self) -> Option<String> {
         (self.state.is_standby() && self.worker.is_some()).then(|| self.active_output.clone())

@@ -662,21 +662,36 @@ pub struct PortraitSegmenter {
     session: Option<Session>,
     rvm_state: RvmRecurrentState,
     input_nchw_buf: Vec<f32>,
+    preferred_backend: String,
+    tried_init: bool,
 }
 
 impl PortraitSegmenter {
     pub fn new(preferred_backend: &str) -> Self {
-        let mut seg = Self {
-            backend_name: "fast_portrait",
-            session: None,
-            rvm_state: RvmRecurrentState::default(),
-            input_nchw_buf: Vec::new(),
-        };
+        let mut seg = Self::bare(preferred_backend);
         seg.init_backend(preferred_backend);
         seg
     }
 
+    /// Segmenter with no session loaded; `init_backend` runs lazily on
+    /// first matte need (see `VideoEffectsPipeline::ensure_backends`).
+    pub fn new_deferred(preferred_backend: &str) -> Self {
+        Self::bare(preferred_backend)
+    }
+
+    fn bare(preferred_backend: &str) -> Self {
+        Self {
+            backend_name: "fast_portrait",
+            session: None,
+            rvm_state: RvmRecurrentState::default(),
+            input_nchw_buf: Vec::new(),
+            preferred_backend: preferred_backend.to_string(),
+            tried_init: false,
+        }
+    }
+
     fn init_backend(&mut self, preferred: &str) {
+        self.tried_init = true;
         if preferred == "fast_portrait" {
             return;
         }
@@ -1118,6 +1133,9 @@ pub struct VideoEffectsPipeline {
     pub last_alpha: std::sync::Arc<Vec<f32>>,
     scratch_small_a: Vec<f32>,
     scratch_small_b: Vec<f32>,
+    preferred_backend: String,
+    face_loaded: bool,
+    defer_backends: bool,
 }
 
 impl VideoEffectsPipeline {
@@ -1125,11 +1143,7 @@ impl VideoEffectsPipeline {
         Self {
             tracker: AutoFrameTracker::default(),
             segmenter: PortraitSegmenter::new(preferred_backend),
-            analyzer: crate::face::build_face_analyzer(match preferred_backend {
-                "fast_portrait" => "skin",
-                "rvm_cpu" | "onnx_cpu" => "onnx_cpu",
-                _ => "auto",
-            }),
+            analyzer: crate::face::build_face_analyzer(Self::face_pref(preferred_backend)),
             last_landmarks: None,
             face_needed_frames: 0,
             face_lock_frames: 0,
@@ -1139,6 +1153,72 @@ impl VideoEffectsPipeline {
             last_alpha: std::sync::Arc::new(Vec::new()),
             scratch_small_a: Vec::new(),
             scratch_small_b: Vec::new(),
+            preferred_backend: preferred_backend.to_string(),
+            face_loaded: true,
+            defer_backends: false,
+        }
+    }
+
+    /// Pipeline with no ONNX sessions loaded (skin-tracker face fallback,
+    /// ellipse matte). Sessions load lazily via `ensure_backends` on the
+    /// first frame whose config needs them — used so the stream worker can
+    /// forward frames immediately while a full pipeline builds in the
+    /// background.
+    pub fn new_deferred(preferred_backend: &str) -> Self {
+        Self {
+            tracker: AutoFrameTracker::default(),
+            segmenter: PortraitSegmenter::new_deferred(preferred_backend),
+            analyzer: Box::new(crate::face::SkinFallback::default()),
+            last_landmarks: None,
+            face_needed_frames: 0,
+            face_lock_frames: 0,
+            prev_denoise: None,
+            cached_bg_key: None,
+            cached_bg: None,
+            last_alpha: std::sync::Arc::new(Vec::new()),
+            scratch_small_a: Vec::new(),
+            scratch_small_b: Vec::new(),
+            face_loaded: preferred_backend == "fast_portrait",
+            defer_backends: false,
+            preferred_backend: preferred_backend.to_string(),
+        }
+    }
+
+    fn face_pref(preferred_backend: &str) -> &'static str {
+        match preferred_backend {
+            "fast_portrait" => "skin",
+            "rvm_cpu" | "onnx_cpu" => "onnx_cpu",
+            _ => "auto",
+        }
+    }
+
+    /// While true, `ensure_backends` is a no-op (a full pipeline is being
+    /// built on another thread and will be swapped in by the caller).
+    pub fn set_defer_backends(&mut self, defer: bool) {
+        self.defer_backends = defer;
+    }
+
+    /// Load the segmenter session / face analyzer on first need.
+    fn ensure_backends(&mut self, cfg: &CameraEffectsConfig) {
+        if self.defer_backends {
+            return;
+        }
+        let need_matte =
+            cfg.blur_enabled || cfg.replace_enabled || cfg.remove_enabled || cfg.key_light_enabled;
+        if need_matte && !self.segmenter.tried_init {
+            let pref = self.segmenter.preferred_backend.clone();
+            self.segmenter.init_backend(&pref);
+        }
+        let need_face = cfg.auto_frame_enabled
+            || cfg.eye_contact_enabled
+            || cfg.key_light_enabled
+            || (cfg.vignette_enabled && cfg.vignette_face_tracking)
+            || (self.segmenter.backend_name == "fast_portrait"
+                && (cfg.blur_enabled || cfg.replace_enabled || cfg.remove_enabled));
+        if need_face && !self.face_loaded {
+            self.analyzer =
+                crate::face::build_face_analyzer(Self::face_pref(&self.preferred_backend));
+            self.face_loaded = true;
         }
     }
 
@@ -1189,6 +1269,10 @@ impl VideoEffectsPipeline {
         if cfg.video_noise_removal_enabled {
             work = self.apply_video_noise_removal(&work, cfg.video_noise_removal_strength);
         }
+
+        // Lazy backend load (deferred pipelines): first frame whose config
+        // needs the session/analyzer pays the init cost.
+        self.ensure_backends(cfg);
 
         // 2. Face tracking (only when needed)
         let need_face = cfg.auto_frame_enabled
@@ -1769,6 +1853,33 @@ mod tests {
             .max()
             .unwrap_or(0);
         assert!(max_diff <= 1, "max diff {max_diff}");
+    }
+
+    #[test]
+    fn deferred_pipeline_loads_backends_only_when_needed() {
+        let mut pipe = VideoEffectsPipeline::new_deferred("rvm_cpu");
+        assert!(!pipe.segmenter.tried_init, "no model load at construction");
+        assert!(!pipe.face_loaded);
+        let frame = build_preset_background("office_blur", 320, 180);
+        // Passthrough-only config: nothing loads.
+        let plain = CameraEffectsConfig::default();
+        let _ = pipe.process_frame(&frame, &plain);
+        assert!(!pipe.segmenter.tried_init);
+        assert!(!pipe.face_loaded);
+        // Blur needs the segmenter; eye contact needs the face analyzer.
+        let needy = CameraEffectsConfig::from_json_value(&serde_json::json!({
+            "effects": {
+                "background_blur": {"enabled": true, "strength": 0.7, "mode": "quality"},
+                "eye_contact": {"enabled": true, "strength": 0.7, "lookAway": true}
+            }
+        }));
+        let out = pipe.process_frame(&frame, &needy);
+        assert_eq!(out.width, 320);
+        assert!(
+            pipe.segmenter.tried_init,
+            "segmenter init on first matte need"
+        );
+        assert!(pipe.face_loaded, "face analyzer built on first face need");
     }
 
     #[test]

@@ -1066,6 +1066,15 @@ async fn not_found() -> Response {
         .into_response()
 }
 
+/// Camera monitor poll interval: fast in standby for quick on-demand wake.
+fn monitor_sleep_ms(standby: bool) -> u64 {
+    if standby {
+        175
+    } else {
+        500
+    }
+}
+
 fn parse_authority_port(s: &str) -> Option<u16> {
     if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) {
         return None;
@@ -1436,9 +1445,16 @@ fn main() {
         }
 
         // Supervise the camera worker and wake the webcam when an app opens the virtual camera.
+        // Poll faster in standby (175 ms) so the 2-tick wake debounce costs
+        // ~0.35 s instead of ~1 s; 500 ms otherwise.
         let monitor_state = Arc::clone(&state);
         std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(500));
+            let standby = monitor_state
+                .camera
+                .lock()
+                .map(|cam| cam.is_standby())
+                .unwrap_or(false);
+            std::thread::sleep(Duration::from_millis(monitor_sleep_ms(standby)));
             let cfg = monitor_state
                 .config
                 .read()
@@ -1931,6 +1947,12 @@ mod tests {
         rx.wait_for(|v| *v).await.expect("shutdown flag observed");
         let mut late_rx = st.shutdown_receiver();
         assert!(*late_rx.borrow_and_update());
+    }
+
+    #[test]
+    fn monitor_polls_fast_in_standby_only() {
+        assert_eq!(monitor_sleep_ms(true), 175);
+        assert_eq!(monitor_sleep_ms(false), 500);
     }
 
     #[test]

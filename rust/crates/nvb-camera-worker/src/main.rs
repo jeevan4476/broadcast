@@ -124,6 +124,21 @@ fn spawn_config_reader(shared: SharedCamCfg) -> std::thread::JoinHandle<()> {
     })
 }
 
+/// Whether the initial config needs neural backends (segmenter session or
+/// ONNX face mesh) — only then is a full pipeline built in the background.
+fn config_needs_models(cfg: &CameraEffectsConfig, backend: &str) -> bool {
+    if backend == "fast_portrait" {
+        return false;
+    }
+    cfg.blur_enabled
+        || cfg.replace_enabled
+        || cfg.remove_enabled
+        || cfg.key_light_enabled
+        || cfg.auto_frame_enabled
+        || cfg.eye_contact_enabled
+        || (cfg.vignette_enabled && cfg.vignette_face_tracking)
+}
+
 fn load_cam_cfg(config_path: Option<&Path>) -> CameraEffectsConfig {
     match config_path {
         Some(cp) => {
@@ -519,8 +534,6 @@ fn run_stream(
     backend: &str,
     mjpeg: bool,
 ) -> Result<(), String> {
-    let mut pipe = VideoEffectsPipeline::new(backend);
-    warn_gpu_runtime_fallback(backend, pipe.segmenter.backend_name);
     let frame_bytes = width * height * 3;
     let mut raw_buf = vec![0u8; frame_bytes];
 
@@ -555,6 +568,27 @@ fn run_stream(
     // only a 1 s mtime fallback for edits made outside the daemon.
     let shared_cfg: SharedCamCfg = Arc::new(RwLock::new(load_cam_cfg(config_path)));
     let _config_reader = spawn_config_reader(Arc::clone(&shared_cfg));
+    // Forward frames immediately with a deferred (fallback) pipeline while
+    // the full ONNX pipeline builds in the background when the initial
+    // config actually needs neural backends.
+    let mut pipe = VideoEffectsPipeline::new_deferred(backend);
+    let mut pending_build: Option<std::sync::mpsc::Receiver<VideoEffectsPipeline>> = None;
+    {
+        let initial_cfg = shared_cfg.read().map(|g| g.clone()).unwrap_or_default();
+        if config_needs_models(&initial_cfg, backend) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let b = backend.to_string();
+            std::thread::spawn(move || {
+                let p = VideoEffectsPipeline::new(&b);
+                warn_gpu_runtime_fallback(&b, p.segmenter.backend_name);
+                let _ = tx.send(p);
+            });
+            pipe.set_defer_backends(true);
+            pending_build = Some(rx);
+        } else {
+            warn_gpu_runtime_fallback(backend, pipe.segmenter.backend_name);
+        }
+    }
     let mut last_cfg_check = Instant::now();
     let mut last_mtime =
         config_path.and_then(|cp| fs::metadata(cp).ok().and_then(|m| m.modified().ok()));
@@ -577,6 +611,11 @@ fn run_stream(
                     }
                 }
             }
+        }
+        let ready = pending_build.as_ref().and_then(|rx| rx.try_recv().ok());
+        if let Some(p) = ready {
+            pipe = p;
+            pending_build = None;
         }
         let cam_cfg = shared_cfg.read().map(|g| g.clone()).unwrap_or_default();
         if let Some(frame) = RgbFrame::from_rgb_vec(width, height, raw_buf.clone()) {
