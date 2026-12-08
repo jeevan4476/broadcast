@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use ort::ep;
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::TensorRef;
 
 use crate::effects::{get_ort_env, AutoFrameTracker, FaceBox, RgbFrame};
 
@@ -277,18 +277,19 @@ impl LandmarkRunner for OrtLandmarkRunner {
     }
     fn run(&mut self, crop: &[f32]) -> Option<LandmarkOutput> {
         let n = self.input;
-        let t = if self.nchw {
+        let outs = if self.nchw {
             let mut v = vec![0f32; crop.len()];
             for i in 0..n * n {
                 for c in 0..3 {
                     v[c * n * n + i] = crop[i * 3 + c];
                 }
             }
-            Tensor::from_array(([1usize, 3, n, n], v)).ok()?
+            let t = TensorRef::from_array_view(([1usize, 3, n, n], v.as_slice())).ok()?;
+            self.session.run(ort::inputs![t]).ok()?
         } else {
-            Tensor::from_array(([1usize, n, n, 3], crop.to_vec())).ok()?
+            let t = TensorRef::from_array_view(([1usize, n, n, 3], crop)).ok()?;
+            self.session.run(ort::inputs![t]).ok()?
         };
-        let outs = self.session.run(ort::inputs![t]).ok()?;
         let mut xyz = None;
         let mut score = None;
         for i in 0..outs.len() {
@@ -453,7 +454,8 @@ impl YunetDetector {
                 }
             }
         }
-        let input = Tensor::from_array(([1usize, 3, n, n], self.nchw_buf.clone())).ok()?;
+        let input =
+            TensorRef::from_array_view(([1usize, 3, n, n], self.nchw_buf.as_slice())).ok()?;
         let outs = self
             .session
             .run(ort::inputs![self.input_name.as_str() => input])

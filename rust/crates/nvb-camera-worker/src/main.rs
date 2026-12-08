@@ -408,7 +408,21 @@ fn spawn_capture(
     mjpeg: bool,
 ) -> Result<Child, String> {
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-hide_banner", "-loglevel", "error", "-f", "v4l2"]);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-probesize",
+        "32",
+        "-analyzeduration",
+        "0",
+        "-f",
+        "v4l2",
+    ]);
     if mjpeg {
         cmd.args(["-input_format", "mjpeg"]);
     }
@@ -430,14 +444,22 @@ fn spawn_loopback_writer(
     fps: u32,
 ) -> Result<Child, String> {
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-hide_banner", "-loglevel", "error"])
-        .args(["-f", "rawvideo", "-pix_fmt", "yuyv422"])
-        .args(["-video_size", &format!("{width}x{height}")])
-        .args(["-framerate", &fps.to_string(), "-i", "-"])
-        .args(["-f", "v4l2", "-pix_fmt", "yuyv422", output])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+    ])
+    .args(["-f", "rawvideo", "-pix_fmt", "yuyv422"])
+    .args(["-video_size", &format!("{width}x{height}")])
+    .args(["-framerate", &fps.to_string(), "-i", "-"])
+    .args(["-f", "v4l2", "-pix_fmt", "yuyv422", output])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
     die_with_parent(&mut cmd);
     cmd.spawn()
         .map_err(|e| format!("failed launching ffmpeg v4l2loopback writer: {e}"))

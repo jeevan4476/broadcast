@@ -19,7 +19,7 @@ use nvb_core::models::model_path;
 use ort::environment::Environment;
 use ort::ep;
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::TensorRef;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -78,35 +78,45 @@ impl RgbFrame {
     }
 
     /// Pack RGB24 frame into V4L2 YUYV (4:2:2) bytes for `v4l2loopback` output.
+    /// Row-parallel; per-pixel math identical to the original serial loop
+    /// (odd trailing pixels dropped, as before).
     pub fn to_yuyv(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.width * self.height * 2);
-        for row in 0..self.height {
-            let row_off = row * self.width * 3;
-            let mut x = 0usize;
-            while x + 1 < self.width {
-                let i0 = row_off + x * 3;
-                let i1 = i0 + 3;
-                let (r0, g0, b0) = (
-                    i32::from(self.data[i0]),
-                    i32::from(self.data[i0 + 1]),
-                    i32::from(self.data[i0 + 2]),
-                );
-                let (r1, g1, b1) = (
-                    i32::from(self.data[i1]),
-                    i32::from(self.data[i1 + 1]),
-                    i32::from(self.data[i1 + 2]),
-                );
-                let y0 = (((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16).clamp(0, 255) as u8;
-                let y1 = (((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16).clamp(0, 255) as u8;
-                let ra = (r0 + r1) >> 1;
-                let ga = (g0 + g1) >> 1;
-                let ba = (b0 + b1) >> 1;
-                let u = (((-38 * ra - 74 * ga + 112 * ba + 128) >> 8) + 128).clamp(0, 255) as u8;
-                let v = (((112 * ra - 94 * ga - 18 * ba + 128) >> 8) + 128).clamp(0, 255) as u8;
-                out.extend_from_slice(&[y0, u, y1, v]);
-                x += 2;
-            }
+        let pairs = self.width / 2;
+        let row_bytes = pairs * 4;
+        let mut out = vec![0u8; row_bytes * self.height];
+        if row_bytes == 0 || self.data.len() < self.width * self.height * 3 {
+            return out;
         }
+        let src = &self.data;
+        out.par_chunks_mut(row_bytes.max(1))
+            .enumerate()
+            .for_each(|(row, out_row)| {
+                let row_off = row * self.width * 3;
+                for (pi, chunk) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let i0 = row_off + pi * 6;
+                    let (r0, g0, b0) = (
+                        i32::from(src[i0]),
+                        i32::from(src[i0 + 1]),
+                        i32::from(src[i0 + 2]),
+                    );
+                    let (r1, g1, b1) = (
+                        i32::from(src[i0 + 3]),
+                        i32::from(src[i0 + 4]),
+                        i32::from(src[i0 + 5]),
+                    );
+                    chunk[0] =
+                        (((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16).clamp(0, 255) as u8;
+                    chunk[2] =
+                        (((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16).clamp(0, 255) as u8;
+                    let ra = (r0 + r1) >> 1;
+                    let ga = (g0 + g1) >> 1;
+                    let ba = (b0 + b1) >> 1;
+                    chunk[1] =
+                        (((-38 * ra - 74 * ga + 112 * ba + 128) >> 8) + 128).clamp(0, 255) as u8;
+                    chunk[3] =
+                        (((112 * ra - 94 * ga - 18 * ba + 128) >> 8) + 128).clamp(0, 255) as u8;
+                }
+            });
         out
     }
 }
@@ -790,51 +800,64 @@ impl PortraitSegmenter {
                     });
             }
 
-            let src_res = Tensor::from_array(([1usize, 3, th, tw], self.input_nchw_buf.clone()));
-            let r1_res =
-                Tensor::from_array((self.rvm_state.r[0].0.clone(), self.rvm_state.r[0].1.clone()));
-            let r2_res =
-                Tensor::from_array((self.rvm_state.r[1].0.clone(), self.rvm_state.r[1].1.clone()));
-            let r3_res =
-                Tensor::from_array((self.rvm_state.r[2].0.clone(), self.rvm_state.r[2].1.clone()));
-            let r4_res =
-                Tensor::from_array((self.rvm_state.r[3].0.clone(), self.rvm_state.r[3].1.clone()));
-            let dr_res = Tensor::from_array(([1usize], vec![dr_val]));
+            // Borrowed tensor views: no per-frame clones of the input or
+            // recurrent-state buffers.
+            let src_res =
+                TensorRef::from_array_view(([1usize, 3, th, tw], self.input_nchw_buf.as_slice()));
+            let r1_res = TensorRef::from_array_view((
+                self.rvm_state.r[0].0.as_slice(),
+                self.rvm_state.r[0].1.as_slice(),
+            ));
+            let r2_res = TensorRef::from_array_view((
+                self.rvm_state.r[1].0.as_slice(),
+                self.rvm_state.r[1].1.as_slice(),
+            ));
+            let r3_res = TensorRef::from_array_view((
+                self.rvm_state.r[2].0.as_slice(),
+                self.rvm_state.r[2].1.as_slice(),
+            ));
+            let r4_res = TensorRef::from_array_view((
+                self.rvm_state.r[3].0.as_slice(),
+                self.rvm_state.r[3].1.as_slice(),
+            ));
+            let dr = [dr_val];
+            let dr_res = TensorRef::from_array_view(([1usize], dr.as_slice()));
+            let outputs = match (src_res, r1_res, r2_res, r3_res, r4_res, dr_res) {
+                (Ok(src), Ok(r1i), Ok(r2i), Ok(r3i), Ok(r4i), Ok(dr)) => sess
+                    .run(ort::inputs![
+                        "src" => src,
+                        "r1i" => r1i,
+                        "r2i" => r2i,
+                        "r3i" => r3i,
+                        "r4i" => r4i,
+                        "downsample_ratio" => dr,
+                    ])
+                    .ok(),
+                _ => None,
+            };
 
-            if let (Ok(src), Ok(r1i), Ok(r2i), Ok(r3i), Ok(r4i), Ok(dr)) =
-                (src_res, r1_res, r2_res, r3_res, r4_res, dr_res)
-            {
-                let run_res = sess.run(ort::inputs![
-                    "src" => src,
-                    "r1i" => r1i,
-                    "r2i" => r2i,
-                    "r3i" => r3i,
-                    "r4i" => r4i,
-                    "downsample_ratio" => dr,
-                ]);
-                if let Ok(outputs) = run_res {
-                    // Outputs: fgr(0), pha(1), r1o(2), r2o(3), r3o(4), r4o(5)
-                    let mut next_r: Option<[(Vec<usize>, Vec<f32>); 4]> = None;
-                    if let (Ok((s1, d1)), Ok((s2, d2)), Ok((s3, d3)), Ok((s4, d4))) = (
-                        outputs[2].try_extract_tensor::<f32>(),
-                        outputs[3].try_extract_tensor::<f32>(),
-                        outputs[4].try_extract_tensor::<f32>(),
-                        outputs[5].try_extract_tensor::<f32>(),
-                    ) {
-                        next_r = Some([
-                            (s1.iter().map(|&v| v as usize).collect(), d1.to_vec()),
-                            (s2.iter().map(|&v| v as usize).collect(), d2.to_vec()),
-                            (s3.iter().map(|&v| v as usize).collect(), d3.to_vec()),
-                            (s4.iter().map(|&v| v as usize).collect(), d4.to_vec()),
-                        ]);
-                    }
-                    if let Some(nr) = next_r {
-                        self.rvm_state.r = nr;
-                    }
-                    if let Ok((_pha_shape, pha_data)) = outputs[1].try_extract_tensor::<f32>() {
-                        if pha_data.len() == tw * th {
-                            return resize_f32_bilinear(pha_data, tw, th, w, h);
-                        }
+            if let Some(outputs) = outputs {
+                // Outputs: fgr(0), pha(1), r1o(2), r2o(3), r3o(4), r4o(5)
+                if let (Ok((s1, d1)), Ok((s2, d2)), Ok((s3, d3)), Ok((s4, d4))) = (
+                    outputs[2].try_extract_tensor::<f32>(),
+                    outputs[3].try_extract_tensor::<f32>(),
+                    outputs[4].try_extract_tensor::<f32>(),
+                    outputs[5].try_extract_tensor::<f32>(),
+                ) {
+                    self.rvm_state.r = [
+                        (s1.iter().map(|&v| v as usize).collect(), d1.to_vec()),
+                        (s2.iter().map(|&v| v as usize).collect(), d2.to_vec()),
+                        (s3.iter().map(|&v| v as usize).collect(), d3.to_vec()),
+                        (s4.iter().map(|&v| v as usize).collect(), d4.to_vec()),
+                    ];
+                }
+                let pha: Option<Vec<f32>> = outputs[1]
+                    .try_extract_tensor::<f32>()
+                    .ok()
+                    .map(|(_, d)| d.to_vec());
+                if let Some(pha_data) = pha {
+                    if pha_data.len() == tw * th {
+                        return resize_f32_bilinear(&pha_data, tw, th, w, h);
                     }
                 }
             }
@@ -955,64 +978,61 @@ pub(crate) fn resize_rgb_bilinear(src: &RgbFrame, dw: usize, dh: usize) -> RgbFr
 pub(crate) fn fast_blur_rgb(src: &RgbFrame, radius: usize) -> RgbFrame {
     let w = src.width;
     let h = src.height;
+    if w == 0 || h == 0 {
+        return src.clone();
+    }
     let r = radius.max(1);
     let mut cur = src.data.clone();
     let mut tmp = vec![0u8; cur.len()];
 
     for _pass in 0..3 {
-        // Horizontal pass with running window sum
+        // Horizontal pass with running window sum, row-parallel.
         let win = (2 * r + 1) as u32;
-        for y in 0..h {
-            let row = y * w * 3;
-            let mut sum = [0u32; 3];
-            for dx in -(r as isize)..=(r as isize) {
-                let sx = dx.clamp(0, (w - 1) as isize) as usize;
-                let idx = row + sx * 3;
-                sum[0] += u32::from(cur[idx]);
-                sum[1] += u32::from(cur[idx + 1]);
-                sum[2] += u32::from(cur[idx + 2]);
-            }
-            for x in 0..w {
-                let di = row + x * 3;
-                tmp[di] = (sum[0] / win) as u8;
-                tmp[di + 1] = (sum[1] / win) as u8;
-                tmp[di + 2] = (sum[2] / win) as u8;
-
-                let old_x = (x as isize - r as isize).clamp(0, (w - 1) as isize) as usize;
-                let new_x = (x as isize + r as isize + 1).clamp(0, (w - 1) as isize) as usize;
-                let oi = row + old_x * 3;
-                let ni = row + new_x * 3;
-                for c in 0..3 {
-                    sum[c] = sum[c] + u32::from(cur[ni + c]) - u32::from(cur[oi + c]);
+        tmp.par_chunks_mut(w * 3)
+            .zip(cur.par_chunks(w * 3))
+            .for_each(|(tmp_row, cur_row)| {
+                let mut sum = [0u32; 3];
+                for dx in -(r as isize)..=(r as isize) {
+                    let sx = dx.clamp(0, (w - 1) as isize) as usize;
+                    let idx = sx * 3;
+                    sum[0] += u32::from(cur_row[idx]);
+                    sum[1] += u32::from(cur_row[idx + 1]);
+                    sum[2] += u32::from(cur_row[idx + 2]);
                 }
-            }
-        }
-
-        // Vertical pass with running window sum
-        for x in 0..w {
-            let mut sum = [0u32; 3];
-            for dy in -(r as isize)..=(r as isize) {
-                let sy = dy.clamp(0, (h - 1) as isize) as usize;
-                let idx = (sy * w + x) * 3;
-                sum[0] += u32::from(tmp[idx]);
-                sum[1] += u32::from(tmp[idx + 1]);
-                sum[2] += u32::from(tmp[idx + 2]);
-            }
-            for y in 0..h {
-                let di = (y * w + x) * 3;
-                cur[di] = (sum[0] / win) as u8;
-                cur[di + 1] = (sum[1] / win) as u8;
-                cur[di + 2] = (sum[2] / win) as u8;
-
-                let old_y = (y as isize - r as isize).clamp(0, (h - 1) as isize) as usize;
-                let new_y = (y as isize + r as isize + 1).clamp(0, (h - 1) as isize) as usize;
-                let oi = (old_y * w + x) * 3;
-                let ni = (new_y * w + x) * 3;
-                for c in 0..3 {
-                    sum[c] = sum[c] + u32::from(tmp[ni + c]) - u32::from(tmp[oi + c]);
+                for x in 0..w {
+                    let di = x * 3;
+                    tmp_row[di] = (sum[0] / win) as u8;
+                    tmp_row[di + 1] = (sum[1] / win) as u8;
+                    tmp_row[di + 2] = (sum[2] / win) as u8;
+                    let old_x = (x as isize - r as isize).clamp(0, (w - 1) as isize) as usize;
+                    let new_x = (x as isize + r as isize + 1).clamp(0, (w - 1) as isize) as usize;
+                    for c in 0..3 {
+                        sum[c] = sum[c] + u32::from(cur_row[new_x * 3 + c])
+                            - u32::from(cur_row[old_x * 3 + c]);
+                    }
                 }
-            }
-        }
+            });
+
+        // Vertical pass, row-parallel window sums (exact integer sums, so
+        // results are bit-identical to the serial running-sum version).
+        cur.par_chunks_mut(w * 3)
+            .enumerate()
+            .for_each(|(y, cur_row)| {
+                for x in 0..w {
+                    let mut sum = [0u32; 3];
+                    for dy in -(r as isize)..=(r as isize) {
+                        let sy =
+                            ((y as isize + dy).clamp(0, (h - 1) as isize) as usize) * w * 3 + x * 3;
+                        sum[0] += u32::from(tmp[sy]);
+                        sum[1] += u32::from(tmp[sy + 1]);
+                        sum[2] += u32::from(tmp[sy + 2]);
+                    }
+                    let di = x * 3;
+                    cur_row[di] = (sum[0] / win) as u8;
+                    cur_row[di + 1] = (sum[1] / win) as u8;
+                    cur_row[di + 2] = (sum[2] / win) as u8;
+                }
+            });
     }
 
     RgbFrame {
@@ -1095,7 +1115,9 @@ pub struct VideoEffectsPipeline {
     prev_denoise: Option<Vec<u8>>,
     cached_bg_key: Option<(String, String, usize, usize)>,
     cached_bg: Option<RgbFrame>,
-    pub last_alpha: Vec<f32>,
+    pub last_alpha: std::sync::Arc<Vec<f32>>,
+    scratch_small_a: Vec<f32>,
+    scratch_small_b: Vec<f32>,
 }
 
 impl VideoEffectsPipeline {
@@ -1103,10 +1125,10 @@ impl VideoEffectsPipeline {
         Self {
             tracker: AutoFrameTracker::default(),
             segmenter: PortraitSegmenter::new(preferred_backend),
-            analyzer: crate::face::build_face_analyzer(if preferred_backend == "fast_portrait" {
-                "skin"
-            } else {
-                "auto"
+            analyzer: crate::face::build_face_analyzer(match preferred_backend {
+                "fast_portrait" => "skin",
+                "rvm_cpu" | "onnx_cpu" => "onnx_cpu",
+                _ => "auto",
             }),
             last_landmarks: None,
             face_needed_frames: 0,
@@ -1114,7 +1136,9 @@ impl VideoEffectsPipeline {
             prev_denoise: None,
             cached_bg_key: None,
             cached_bg: None,
-            last_alpha: Vec::new(),
+            last_alpha: std::sync::Arc::new(Vec::new()),
+            scratch_small_a: Vec::new(),
+            scratch_small_b: Vec::new(),
         }
     }
 
@@ -1126,7 +1150,7 @@ impl VideoEffectsPipeline {
         self.prev_denoise = None;
         self.cached_bg_key = None;
         self.cached_bg = None;
-        self.last_alpha.clear();
+        self.last_alpha = std::sync::Arc::new(Vec::new());
     }
 
     pub fn face_lock_rate(&self) -> f64 {
@@ -1170,7 +1194,7 @@ impl VideoEffectsPipeline {
         let need_face = cfg.auto_frame_enabled
             || cfg.eye_contact_enabled
             || cfg.key_light_enabled
-            || cfg.vignette_enabled
+            || (cfg.vignette_enabled && cfg.vignette_face_tracking)
             || (self.segmenter.backend_name == "fast_portrait"
                 && (cfg.blur_enabled || cfg.replace_enabled || cfg.remove_enabled));
         self.last_landmarks = if need_face {
@@ -1226,8 +1250,8 @@ impl VideoEffectsPipeline {
             } else {
                 "quality"
             };
-            let a = self.segmenter.segment_alpha(&work, face, quality);
-            self.last_alpha = a.clone();
+            let a = std::sync::Arc::new(self.segmenter.segment_alpha(&work, face, quality));
+            self.last_alpha = std::sync::Arc::clone(&a);
             Some(a)
         } else {
             None
@@ -1241,13 +1265,15 @@ impl VideoEffectsPipeline {
             }
         } else if cfg.replace_enabled {
             if let Some(ref a) = alpha {
-                let bg = self.get_replacement_bg(
+                self.ensure_replacement_bg(
                     &cfg.replace_image_path,
                     &cfg.replace_preset,
                     work.width,
                     work.height,
                 );
-                crate::composite::alpha_blend_rows(&mut work, &bg, a);
+                if let Some(bg) = self.cached_bg.as_ref() {
+                    crate::composite::alpha_blend_rows(&mut work, bg, a);
+                }
             }
         } else if cfg.remove_enabled {
             if let Some(ref a) = alpha {
@@ -1266,26 +1292,34 @@ impl VideoEffectsPipeline {
             }
         }
 
-        // 6. Subject-masked Virtual Key Light
-        if cfg.key_light_enabled {
-            apply_virtual_key_light(
-                &mut work,
-                alpha.as_deref(),
-                fcx,
-                fcy,
-                cfg.key_light_warmth,
-                cfg.key_light_intensity,
-            );
-        }
-
-        // 7. Face-tracked Vignette
-        if cfg.vignette_enabled {
+        // 6+7. Subject-masked Virtual Key Light and/or face-tracked
+        // Vignette. Fused into one pixel pass when both are on.
+        let vig = if cfg.vignette_enabled {
             let (vcx, vcy) = if cfg.vignette_face_tracking {
                 (fcx, fcy)
             } else {
                 (0.5, 0.5)
             };
-            apply_vignette(&mut work, cfg.vignette_strength, vcx, vcy);
+            Some((cfg.vignette_strength, vcx, vcy))
+        } else {
+            None
+        };
+        if cfg.key_light_enabled || vig.is_some() {
+            apply_key_light_and_vignette(
+                &mut work,
+                alpha.as_deref().map(|v| &**v),
+                fcx,
+                fcy,
+                cfg.key_light_warmth,
+                if cfg.key_light_enabled {
+                    cfg.key_light_intensity
+                } else {
+                    0.0
+                },
+                vig,
+                &mut self.scratch_small_a,
+                &mut self.scratch_small_b,
+            );
         }
 
         let preview = raw_out.map(|raw| {
@@ -1296,18 +1330,10 @@ impl VideoEffectsPipeline {
         (work, preview)
     }
 
-    fn get_replacement_bg(
-        &mut self,
-        image_path: &str,
-        preset: &str,
-        w: usize,
-        h: usize,
-    ) -> RgbFrame {
+    fn ensure_replacement_bg(&mut self, image_path: &str, preset: &str, w: usize, h: usize) {
         let key = (image_path.to_string(), preset.to_string(), w, h);
-        if self.cached_bg_key.as_ref() == Some(&key) {
-            if let Some(ref bg) = self.cached_bg {
-                return bg.clone();
-            }
+        if self.cached_bg_key.as_ref() == Some(&key) && self.cached_bg.is_some() {
+            return;
         }
         let bg = if !image_path.is_empty() && Path::new(image_path).is_file() {
             RgbFrame::load_from_path(Path::new(image_path))
@@ -1317,8 +1343,7 @@ impl VideoEffectsPipeline {
             build_preset_background(preset, w, h)
         };
         self.cached_bg_key = Some(key);
-        self.cached_bg = Some(bg.clone());
-        bg
+        self.cached_bg = Some(bg);
     }
 
     /// Fast edge-preserving 3x3 bilateral-weighted spatial + motion-aware temporal denoiser.
@@ -1440,6 +1465,7 @@ fn apply_auto_frame(src: &RgbFrame, cx: f32, cy: f32, zoom: f32) -> RgbFrame {
     resize_rgb_bilinear(&cropped, w, h)
 }
 
+#[allow(dead_code)]
 fn apply_virtual_key_light(
     img: &mut RgbFrame,
     alpha: Option<&[f32]>,
@@ -1496,6 +1522,7 @@ fn apply_virtual_key_light(
         });
 }
 
+#[allow(dead_code)]
 fn apply_vignette(img: &mut RgbFrame, strength: f32, cx: f32, cy: f32) {
     let s = strength.clamp(0.0, 1.0);
     if s <= 0.01 {
@@ -1525,6 +1552,121 @@ fn apply_vignette(img: &mut RgbFrame, strength: f32, cx: f32, cy: f32) {
         });
 }
 
+/// Fused virtual-key-light + vignette single pass over small (64-wide)
+/// falloff/attenuation grids kept in caller-owned scratch buffers — no
+/// full-frame f32 buffers are allocated. Pixel math matches applying
+/// `apply_virtual_key_light` then `apply_vignette` sequentially.
+#[allow(clippy::too_many_arguments)]
+fn apply_key_light_and_vignette(
+    img: &mut RgbFrame,
+    alpha: Option<&[f32]>,
+    cx: f32,
+    cy: f32,
+    warmth: f32,
+    intensity: f32,
+    vignette: Option<(f32, f32, f32)>,
+    falloff_scratch: &mut Vec<f32>,
+    att_scratch: &mut Vec<f32>,
+) {
+    let (w, h) = (img.width, img.height);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let sw = 64usize;
+    let sh = ((sw * h) / w.max(1)).max(36);
+    let key_on = intensity.clamp(0.0, 1.0) > 0.01;
+    let warmth = warmth.clamp(0.0, 1.0);
+    let intensity = intensity.clamp(0.0, 1.0);
+    if key_on {
+        falloff_scratch.resize(sw * sh, 0.0);
+        let lx = (cx - 0.06) * sw as f32;
+        let ly = (cy - 0.08).max(0.15) * sh as f32;
+        for y in 0..sh {
+            for x in 0..sw {
+                let d2 = ((x as f32 - lx) / (sw as f32 * 0.48)).powi(2)
+                    + ((y as f32 - ly) / (sh as f32 * 0.55)).powi(2);
+                falloff_scratch[y * sw + x] = (-0.95 * d2).exp();
+            }
+        }
+    }
+    let g_extra = [
+        (intensity * (0.28 + 0.22 * warmth) * 256.0).round() as u32,
+        (intensity * (0.28 + 0.06 * (1.0 - (warmth - 0.5).abs() * 2.0)) * 256.0).round() as u32,
+        (intensity * (0.34 - 0.22 * warmth) * 256.0).round() as u32,
+    ];
+    let add_u16 = [
+        (intensity * (14.0 + 14.0 * warmth)).round() as u32,
+        (intensity * 14.0).round() as u32,
+        (intensity * (20.0 - 12.0 * warmth)).round() as u32,
+    ];
+    let vig = vignette.filter(|(s, _, _)| *s > 0.01);
+    if let Some((s, vcx, vcy)) = vig {
+        let s = s.clamp(0.0, 1.0);
+        att_scratch.resize(sw * sh, 0.0);
+        for y in 0..sh {
+            let ny = (y as f32 / (sh - 1).max(1) as f32 - vcy) / 0.62;
+            for x in 0..sw {
+                let nx = (x as f32 / (sw - 1).max(1) as f32 - vcx) / 0.62;
+                att_scratch[y * sw + x] =
+                    (1.0 - s * 0.72 * (nx * nx + ny * ny).min(1.4)).clamp(0.0, 1.0);
+            }
+        }
+    }
+    let scale_x = sw as f32 / w as f32;
+    let scale_y = sh as f32 / h as f32;
+    let falloff: &[f32] = falloff_scratch;
+    let att: &[f32] = att_scratch;
+    img.data
+        .par_chunks_mut(w * 3)
+        .enumerate()
+        .for_each(|(y, row)| {
+            // Row params hoisted; sx advances by scale_x instead of a
+            // multiply per pixel (drift over one row is < 1e-3 cells).
+            let sy = (((y as f32 + 0.5) * scale_y) - 0.5).clamp(0.0, (sh - 1) as f32);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let fy = sy - y0 as f32;
+            let (r00, r01) = (y0 * sw, y1 * sw);
+            let swm1 = (sw - 1) as f32;
+            let mut sx_raw = (0.5 * scale_x) - 0.5;
+            for x in 0..w {
+                let p = x * 3;
+                let i = y * w + x;
+                let sx = sx_raw.clamp(0.0, swm1);
+                sx_raw += scale_x;
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(sw - 1);
+                let fx = sx - x0 as f32;
+                if key_on {
+                    let f = (falloff[r00 + x0] * (1.0 - fx) * (1.0 - fy)
+                        + falloff[r00 + x1] * fx * (1.0 - fy)
+                        + falloff[r01 + x0] * (1.0 - fx) * fy
+                        + falloff[r01 + x1] * fx * fy)
+                        .clamp(0.0, 1.0);
+                    let subj = alpha.map_or(1.0, |a| a[i]);
+                    let m = (f * (0.15 + 0.85 * subj) * 256.0) as u32;
+                    for c in 0..3 {
+                        let scale = 256 + ((m * g_extra[c]) >> 8);
+                        let lift = (m * add_u16[c]) >> 8;
+                        let val = ((u32::from(row[p + c]) * scale) >> 8) + lift;
+                        row[p + c] = val.min(255) as u8;
+                    }
+                }
+                if vig.is_some() {
+                    let a = (att[r00 + x0] * (1.0 - fx) * (1.0 - fy)
+                        + att[r00 + x1] * fx * (1.0 - fy)
+                        + att[r01 + x0] * (1.0 - fx) * fy
+                        + att[r01 + x1] * fx * fy)
+                        .clamp(0.0, 1.0);
+                    let au = (a * 256.0) as u16;
+                    for c in 0..3 {
+                        row[p + c] = ((u16::from(row[p + c]) * au) >> 8) as u8;
+                    }
+                }
+            }
+        });
+}
+
 fn render_split_frame(raw: &RgbFrame, proc: &mut RgbFrame, split_pos: f32) {
     let pos = split_pos.clamp(0.05, 0.95);
     let split_x = ((proc.width as f32 * pos).round() as usize).min(proc.width);
@@ -1545,6 +1687,101 @@ fn render_split_frame(raw: &RgbFrame, proc: &mut RgbFrame, split_pos: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn to_yuyv_matches_sequential_reference_including_odd_width() {
+        // Reference implementation (the original serial loop, verbatim math).
+        fn reference(f: &RgbFrame) -> Vec<u8> {
+            let mut out = Vec::new();
+            for row in 0..f.height {
+                let row_off = row * f.width * 3;
+                let mut x = 0usize;
+                while x + 1 < f.width {
+                    let i0 = row_off + x * 3;
+                    let i1 = i0 + 3;
+                    let (r0, g0, b0) = (
+                        i32::from(f.data[i0]),
+                        i32::from(f.data[i0 + 1]),
+                        i32::from(f.data[i0 + 2]),
+                    );
+                    let (r1, g1, b1) = (
+                        i32::from(f.data[i1]),
+                        i32::from(f.data[i1 + 1]),
+                        i32::from(f.data[i1 + 2]),
+                    );
+                    let y0 = (((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16).clamp(0, 255) as u8;
+                    let y1 = (((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16).clamp(0, 255) as u8;
+                    let ra = (r0 + r1) >> 1;
+                    let ga = (g0 + g1) >> 1;
+                    let ba = (b0 + b1) >> 1;
+                    let u =
+                        (((-38 * ra - 74 * ga + 112 * ba + 128) >> 8) + 128).clamp(0, 255) as u8;
+                    let v = (((112 * ra - 94 * ga - 18 * ba + 128) >> 8) + 128).clamp(0, 255) as u8;
+                    out.extend_from_slice(&[y0, u, y1, v]);
+                    x += 2;
+                }
+            }
+            out
+        }
+        for (w, h) in [(5usize, 3usize), (64, 48), (63, 17), (1, 4), (2, 2)] {
+            let mut f = RgbFrame::new(w, h);
+            for (i, v) in f.data.iter_mut().enumerate() {
+                *v = ((i * 37 + 11) % 256) as u8;
+            }
+            assert_eq!(f.to_yuyv(), reference(&f), "{w}x{h}");
+        }
+    }
+
+    #[test]
+    fn fused_keylight_vignette_matches_sequential_within_one_lsb() {
+        let (w, h) = (320usize, 180usize);
+        let mut base = RgbFrame::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let p = (y * w + x) * 3;
+                base.data[p] = (x % 256) as u8;
+                base.data[p + 1] = (y % 256) as u8;
+                base.data[p + 2] = ((x + y) % 256) as u8;
+            }
+        }
+        let alpha: Vec<f32> = (0..w * h).map(|i| (i % w) as f32 / w as f32).collect();
+        let mut sequential = base.clone();
+        apply_virtual_key_light(&mut sequential, Some(&alpha), 0.45, 0.4, 0.65, 0.55);
+        apply_vignette(&mut sequential, 0.5, 0.45, 0.4);
+        let mut fused = base;
+        let (mut sa, mut sb) = (Vec::new(), Vec::new());
+        apply_key_light_and_vignette(
+            &mut fused,
+            Some(&alpha),
+            0.45,
+            0.4,
+            0.65,
+            0.55,
+            Some((0.5, 0.45, 0.4)),
+            &mut sa,
+            &mut sb,
+        );
+        let max_diff = sequential
+            .data
+            .iter()
+            .zip(&fused.data)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 1, "max diff {max_diff}");
+    }
+
+    #[test]
+    fn cpu_backends_do_not_load_cuda_face_analyzer() {
+        for backend in ["rvm_cpu", "onnx_cpu"] {
+            let pipe = VideoEffectsPipeline::new(backend);
+            assert_ne!(
+                pipe.analyzer.backend_name(),
+                "onnx_face_mesh_cuda",
+                "{backend} must not init CUDA for the face analyzer"
+            );
+        }
+    }
 
     #[test]
     fn pure_rust_video_pipeline_processes_all_effects() {
