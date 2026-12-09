@@ -753,7 +753,18 @@ async fn post_mic_config(
     }
     let mut restart = false;
     let cfg_clone = {
-        let mut cfg = st.config.write().unwrap();
+        let mut cfg = match st.config.write() {
+            Ok(g) => g,
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: "config lock poisoned".to_string(),
+                    }),
+                )
+                    .into_response();
+            }
+        };
         if let Some(dev) = body.get("device").and_then(Value::as_str) {
             cfg.microphone.device = dev.to_string();
             restart = true;
@@ -826,7 +837,18 @@ async fn post_spk_config(
     }
     let mut restart = false;
     let cfg_clone = {
-        let mut cfg = st.config.write().unwrap();
+        let mut cfg = match st.config.write() {
+            Ok(g) => g,
+            Err(_) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: "config lock poisoned".to_string(),
+                    }),
+                )
+                    .into_response();
+            }
+        };
         if let Some(dev) = body.get("device").and_then(Value::as_str) {
             cfg.speaker.device = dev.to_string();
             restart = true;
@@ -1970,5 +1992,61 @@ mod tests {
         assert_eq!(mic["noise_removed_db"], 0.0);
         assert_eq!(mic["vad"], false);
         assert!(!v["speaker"].as_object().unwrap().contains_key("vad"));
+    }
+
+    #[tokio::test]
+    async fn audio_config_routes_return_500_on_poisoned_lock() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let cfg_path = std::env::temp_dir().join(format!(
+            "nvb_poison_{}_{}.json",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let st = AppState::new(cfg_path.clone(), "tok".to_string());
+
+        // Poison the config lock: a thread panics while holding the write guard.
+        let cfg_arc = Arc::clone(&st.config);
+        let _ = std::thread::spawn(move || {
+            let _g = cfg_arc.write().unwrap();
+            panic!("poison config lock for test");
+        })
+        .join();
+        assert!(st.config.write().is_err(), "config lock should be poisoned");
+
+        let app = build_router(Arc::clone(&st));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        for route in ["/api/audio/mic/config", "/api/audio/speaker/config"] {
+            let payload = "{}";
+            let req = format!(
+                "POST {route} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-NVB-Token: tok\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            tokio::time::timeout(Duration::from_secs(5), s.read_to_string(&mut resp))
+                .await
+                .expect("timeout")
+                .unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 500"),
+                "{route} should return 500 on poisoned lock, got: {resp}"
+            );
+            let (a, b) = (resp.find('{').unwrap(), resp.rfind('}').unwrap());
+            let v: Value = serde_json::from_str(&resp[a..=b]).unwrap();
+            assert_eq!(v["error"], "config lock poisoned", "{route}: {resp}");
+        }
+
+        server.abort();
+        let _ = fs::remove_file(&cfg_path);
     }
 }
