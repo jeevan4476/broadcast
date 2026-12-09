@@ -718,12 +718,16 @@ impl AudioProcessor {
             let target_db = cfg.auto_gain_target_db;
             let (chunk_rms_db, chunk_peak_db) = compute_rms_db(work);
             let speech_weight = if has_neural && nr_on {
-                // Blend level confidence with gentle neural presence when noise removal is active
+                // Python parity: with a neural backend the AGC only boosts while the
+                // RNNoise VAD hang time is active. The previous `level_w * 0.65`
+                // fallback let loud non-speech transients (keyboard clicks: high
+                // chunk RMS, no VAD speech) pull the gain up, raising the non-speech
+                // floor in the typing_echo bench scenario.
                 let level_w = ((chunk_rms_db + 48.0) / 14.0).clamp(0.0, 1.0);
                 if self.vad_hold_frames > 0 {
                     level_w
                 } else {
-                    level_w * 0.65
+                    0.0
                 }
             } else {
                 ((chunk_rms_db + 44.0) / 14.0).clamp(0.0, 1.0)
@@ -903,7 +907,8 @@ impl AudioProcessor {
             let p = f64::from(rnnoise.process_frame(&mut self.rn_frame_out, &self.rn_frame_in));
             self.last_speech_prob = p;
             if p > 0.35 {
-                self.vad_hold_frames = 14;
+                // 18-frame (~180 ms) hang time, matching the Python RNNoise path.
+                self.vad_hold_frames = 18;
             } else if self.vad_hold_frames > 0 {
                 self.vad_hold_frames -= 1;
             }
@@ -956,7 +961,8 @@ impl AudioProcessor {
             prob_sum += p;
             prob_cnt += 1;
             if p > 0.35 {
-                self.vad_hold_frames = 14;
+                // 18-frame (~180 ms) hang time, matching the Python RNNoise path.
+                self.vad_hold_frames = 18;
             } else if self.vad_hold_frames > 0 {
                 self.vad_hold_frames -= 1;
             }
@@ -1067,9 +1073,14 @@ impl AudioProcessor {
                 if echo_on {
                     let renv = 0.88 * self.reverb_env[k] + 0.12 * mag_sq;
                     self.reverb_env[k] = renv;
-                    let late = echo_strength * 0.60 * renv;
+                    // Python parity (frozen reference): late-reflection estimate
+                    // `echo_strength * 0.72 * reverb_env`, per-bin gain floor 0.10.
+                    // The previous 0.60 / 0.25 values capped dereverb at ~-12 dB/bin
+                    // (vs Python's ~-20 dB/bin), weakening reverb-tail suppression
+                    // in the typing_echo bench scenario.
+                    let late = echo_strength * 0.72 * renv;
                     let derev = (mag_sq - late).max(0.0) / (mag_sq + 1e-12);
-                    gain *= derev.max(0.25);
+                    gain *= derev.max(0.10);
                 }
 
                 // Temporal gain smoothing suppresses musical-noise / watery artifacts
@@ -1887,6 +1898,119 @@ mod tests {
         assert!(
             s_out_rms < -48.0,
             "AGC2 must not pump silence: {s_out_rms:.1} dB"
+        );
+    }
+
+    #[test]
+    fn rnnoise_vad_hold_is_18_frames_after_speech_prob() {
+        // Python parity: RNNoise speech prob > 0.35 sets an 18-frame (~180 ms) hang time.
+        let mut proc = AudioProcessor::new(SAMPLE_RATE);
+        let cfg = AudioProcessConfig {
+            highpass_enabled: false,
+            noise_removal_enabled: true,
+            noise_removal_strength: 0.9,
+            room_echo_removal_enabled: false,
+            room_echo_removal_strength: 0.5,
+            studio_voice_enabled: false,
+            studio_voice_profile: "default".to_string(),
+            noise_gate_enabled: false,
+            noise_gate_db: -46.0,
+            auto_gain_enabled: false,
+            auto_gain_target_db: -16.0,
+        };
+        let clip = generate_sample_clip("fan", SAMPLE_RATE, 2.0);
+        let mut saw_speech_hold = false;
+        for chunk in clip.chunks(RNNOISE_FRAME_SAMPLES * 2) {
+            let _ = proc.process_pcm16(chunk, &cfg);
+            if proc.last_speech_prob > 0.35 {
+                assert_eq!(
+                    proc.vad_hold_frames, 18,
+                    "speech frame should set the 18-frame VAD hold"
+                );
+                saw_speech_hold = true;
+                break;
+            }
+        }
+        assert!(
+            saw_speech_hold,
+            "expected a speech-prob frame in the fan clip"
+        );
+    }
+
+    #[test]
+    fn agc_does_not_boost_loud_pure_noise_without_vad_speech() {
+        // Python parity / typing_echo fix: with a neural backend and no VAD speech,
+        // loud non-speech (fan noise standing in for keyboard clicks) must not pull
+        // the AGC gain up. AGC-on output should track AGC-off output closely.
+        let clip = generate_sample_clip("pure_noise", SAMPLE_RATE, 1.5);
+        let base = AudioProcessConfig {
+            highpass_enabled: true,
+            highpass_hz: 85.0,
+            noise_removal_enabled: true,
+            noise_removal_strength: 0.9,
+            room_echo_removal_enabled: false,
+            room_echo_removal_strength: 0.5,
+            studio_voice_enabled: false,
+            studio_voice_profile: "default".to_string(),
+            noise_gate_enabled: false,
+            noise_gate_db: -46.0,
+            auto_gain_enabled: false,
+            auto_gain_target_db: -16.0,
+        };
+
+        let mut proc_off = AudioProcessor::new(SAMPLE_RATE);
+        let mut out_off = Vec::new();
+        for chunk in clip.chunks(RNNOISE_FRAME_SAMPLES * 2) {
+            out_off.extend_from_slice(&proc_off.process_pcm16(chunk, &base));
+        }
+
+        let mut cfg_on = base.clone();
+        cfg_on.auto_gain_enabled = true;
+        let mut proc_on = AudioProcessor::new(SAMPLE_RATE);
+        let mut out_on = Vec::new();
+        for chunk in clip.chunks(RNNOISE_FRAME_SAMPLES * 2) {
+            out_on.extend_from_slice(&proc_on.process_pcm16(chunk, &cfg_on));
+        }
+
+        let (off_rms, _) = compute_rms_db(&pcm16_to_f32(&out_off));
+        let (on_rms, _) = compute_rms_db(&pcm16_to_f32(&out_on));
+        assert!(
+            on_rms < off_rms + 2.0,
+            "AGC boosted non-speech noise: off={off_rms:.1} dB on={on_rms:.1} dB"
+        );
+    }
+
+    #[test]
+    fn spectral_dereverb_floor_deep_after_loud_burst_decays() {
+        // Python parity: dereverb per-bin gain floor is 0.10 (~-20 dB), not 0.25.
+        // Prime the reverb envelope with a loud burst, then feed much quieter noise:
+        // the late-reflection estimate stays above the quiet magnitude, so the
+        // dereverb gain settles at the floor and the tail is attenuated >14 dB.
+        let mut proc = AudioProcessor::with_backend(SAMPLE_RATE, AudioBackend::Dsp);
+        let mut stream: Vec<f32> = (0..2 * SAMPLE_RATE as usize)
+            .map(|i| {
+                let amp = if i < SAMPLE_RATE as usize { 0.5 } else { 0.05 };
+                (amp * (2.0 * PI * 300.0 * i as f64 / f64::from(SAMPLE_RATE)).sin()) as f32
+            })
+            .collect();
+        // Feed one continuous stream in 480-sample chunks (as the live path does).
+        for chunk in stream.chunks_mut(RNNOISE_FRAME_SAMPLES) {
+            proc.process_spectral_in_place(chunk, false, 0.0, true, 0.7);
+        }
+        // Measure the quiet tail shortly after the loud burst ends, while the
+        // reverb envelope is still ~100x the quiet magnitude (before its
+        // 0.88-per-hop decay catches up, ~30 hops) and the smoothed per-bin
+        // gain has settled onto the 0.10 floor.
+        let tail_start = SAMPLE_RATE as usize + 2400;
+        let tail_end = SAMPLE_RATE as usize + 4800;
+        let quiet_ref: Vec<f32> = (tail_start..tail_end)
+            .map(|i| (0.05 * (2.0 * PI * 300.0 * i as f64 / f64::from(SAMPLE_RATE)).sin()) as f32)
+            .collect();
+        let (in_rms, _) = compute_rms_db(&quiet_ref);
+        let (out_rms, _) = compute_rms_db(&stream[tail_start..tail_end]);
+        assert!(
+            out_rms < in_rms - 14.0,
+            "dereverb tail attenuation too shallow (floor 0.10 expected): in={in_rms:.1} dB out={out_rms:.1} dB"
         );
     }
 }
