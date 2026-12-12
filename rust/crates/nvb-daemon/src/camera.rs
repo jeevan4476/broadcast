@@ -53,9 +53,10 @@ impl Worker {
 
 /// Return freed heap pages to the OS (glibc only; a no-op elsewhere).
 ///
-/// Called after the camera worker exits and after an offline file job
-/// ends, so transient allocations do not linger as daemon PSS. This is
-/// deliberately not called from any audio code path.
+/// Called after the camera worker exits, after an offline file job ends,
+/// and after the mic/speaker engine threads stop (their processors/models
+/// are dropped on thread exit), so transient allocations do not linger as
+/// daemon PSS/RSS.
 pub(crate) fn reclaim_heap() {
     #[cfg(target_env = "gnu")]
     // SAFETY: `malloc_trim(0)` is a glibc-only call that releases all free

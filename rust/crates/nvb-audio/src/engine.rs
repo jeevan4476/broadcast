@@ -1631,4 +1631,27 @@ mod tests {
         assert_eq!(engine.mic_meter().backend, "nnnoiseless");
         assert_eq!(engine.speaker_meter().backend, "nnnoiseless");
     }
+
+    #[test]
+    fn stop_on_idle_engine_is_idempotent_and_keeps_meters_stopped() {
+        // Processors live inside the mic/speaker engine threads and are dropped
+        // when those threads exit; stop_* joins them. Stopping an idle engine
+        // must stay a no-op (no threads to join) and leave meters reporting the
+        // configured backend rather than live levels.
+        let cfg = BroadcastConfig {
+            audio_backend: "pyrnnoise".to_string(),
+            ..Default::default()
+        };
+        let engine = AudioEngine::new(Arc::new(RwLock::new(cfg)));
+        engine.stop_microphone();
+        engine.stop_speakers();
+        engine.stop_microphone();
+        engine.stop_speakers();
+        assert!(!engine.mic_running());
+        assert!(!engine.speaker_running());
+        assert_eq!(engine.mic_meter().backend, "nnnoiseless");
+        assert_eq!(engine.speaker_meter().backend, "nnnoiseless");
+        assert_eq!(engine.mic_meter().input_rms_db, -90.0);
+        assert_eq!(engine.speaker_meter().input_rms_db, -90.0);
+    }
 }

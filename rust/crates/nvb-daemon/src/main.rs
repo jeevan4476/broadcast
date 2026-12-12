@@ -737,7 +737,14 @@ async fn post_mic_stop(
     if !st.check_auth(&headers, &q) {
         return unauthorized();
     }
+    let was_running = st.audio.mic_running();
     st.audio.stop_microphone();
+    if was_running {
+        // The mic thread (and its AudioProcessor/models) has been joined and
+        // dropped; return the freed heap pages to the OS so idle RSS falls
+        // back instead of plateauing at the audio-working-set high-water mark.
+        camera::reclaim_heap();
+    }
     Json(json!({"ok": true, "message": "Stopped virtual microphone", "telemetry": st.telemetry()}))
         .into_response()
 }
@@ -821,7 +828,13 @@ async fn post_spk_stop(
     if !st.check_auth(&headers, &q) {
         return unauthorized();
     }
+    let was_running = st.audio.speaker_running();
     st.audio.stop_speakers();
+    if was_running {
+        // See post_mic_stop: processors are dropped when the engine threads
+        // are joined; trim the heap so idle RSS does not plateau.
+        camera::reclaim_heap();
+    }
     Json(json!({"ok": true, "message": "Stopped virtual speakers", "telemetry": st.telemetry()}))
         .into_response()
 }
