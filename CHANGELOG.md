@@ -14,6 +14,15 @@ All notable changes, root-cause engineering notes, and audio/video fixes for **B
 - **Benchmark harness replays the frozen Python reference** (`PythonReferenceAdapter`) instead of running live Python; gates compare Rust against the frozen numbers and reports label the column "Python (frozen 2026-12-06)".
 - Full-profile benchmark results refreshed in `bench/RESULTS.md` (see that file for current Rust numbers vs frozen Python, and known audio gaps).
 
+### Fixed
+- **Audio config routes no longer panic on a poisoned config lock** (`POST /api/audio/mic/config`, `POST /api/audio/speaker/config`): both now return a graceful 500 `config lock poisoned`, mirroring the camera-config route (581602d), with a live-HTTP poisoned-lock test.
+- **`typing_echo` audio gap — Python-parity DSP constants restored** (bench was Rust +3.2 dB vs frozen Python +12.0 dB Voice-SNR gain): spectral dereverb late coefficient 0.60 → 0.72 and gain floor 0.25 → 0.10; RNNoise VAD hang time 14 → 18 frames; neural AGC no longer boosts loud non-speech transients (keyboard clicks) on level alone — it requires active VAD, as the Python chain did. Remaining divergences (AGC2 compression/clamps, STFT gain smoothing) are documented in `docs/audit-2026-12.md` pending a measured bench A/B.
+- **`atty`/clap 3 removed from the dependency graph**: `nnnoiseless` is now consumed with `default-features = false` (only its CLI binary needed clap 3 → atty; the `DenoiseState` library surface does not). 26 now-orphaned packages pruned from `Cargo.lock` (closure re-verified by reachability script).
+- **Idle RSS after audio stop**: mic/speaker processors were already dropped when the engine threads are joined on stop, but the freed model heap stayed in the allocator (RSS plateau at the audio high-water mark). The stop routes now call the existing `malloc_trim` heap reclaim after a running engine stops.
+- **Camera deferred-build fallback**: code-read pass over the camera perf round found the stream worker swallowed background-build channel errors, which could leave backends deferred forever; it now falls back to lazy loading. No other gaps found (see `docs/audit-2026-12.md`).
+
+> Verification note: this round was made under a no-build constraint (user CPU/GPU busy) — nothing was compiled or executed locally. All tests above are unverified until GitHub CI runs them (including the release `--locked` build against the hand-pruned lockfile), and any fps/dB target must be re-measured with the bench suite.
+
 ### Upgrading from the Python engine
 - **Run `nv-broadcast download-models --runtime` once to keep GPU effects.** The Rust runtime no longer discovers ONNX Runtime inside the old Python `.venv`; on a machine with an NVIDIA GPU but no provisioned CUDA runtime, segmentation silently fell back to `fast_portrait` with only a generic doctor warning. `doctor`, `status`, `start`, the camera worker, and daemon telemetry now print: `Run: nv-broadcast download-models --runtime (downloads the CUDA ONNX Runtime, ~1-2 GB)`. No auto-download is performed.
 
