@@ -612,10 +612,20 @@ fn run_stream(
                 }
             }
         }
-        let ready = pending_build.as_ref().and_then(|rx| rx.try_recv().ok());
-        if let Some(p) = ready {
-            pipe = p;
-            pending_build = None;
+        match pending_build.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(p)) => {
+                pipe = p;
+                pending_build = None;
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                // Background build thread died before sending: fall back to
+                // lazy backend loading on the deferred pipeline instead of
+                // deferring forever (ensure_backends early-returns while
+                // defer_backends is set).
+                pending_build = None;
+                pipe.set_defer_backends(false);
+            }
+            _ => {}
         }
         let cam_cfg = shared_cfg.read().map(|g| g.clone()).unwrap_or_default();
         if let Some(frame) = RgbFrame::from_rgb_vec(width, height, raw_buf.clone()) {
