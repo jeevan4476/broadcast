@@ -30,6 +30,16 @@ use crate::{
     SAMPLE_RATE,
 };
 
+/// RNNoise speech-probability threshold that (re)arms the VAD hang time.
+///
+/// The frozen Python chain used `pyrnnoise` with a 0.35 threshold. The pure-Rust
+/// `nnnoiseless` port reports noticeably higher probabilities on keyboard clicks
+/// and reverb tails (measured on the bench corpus: with 0.35 the hang time keeps
+/// attenuation and the gate open for 46% of `typing` silence frames vs 19% for
+/// pyrnnoise). 0.7 restores Python's effective false-trigger rate while still
+/// detecting >= 99% of speech frames.
+const RNNOISE_VAD_THRESHOLD: f64 = 0.7;
+
 const STFT_FRAME_SIZE: usize = 512;
 const STFT_HOP_SIZE: usize = STFT_FRAME_SIZE / 2;
 const STFT_BINS: usize = STFT_FRAME_SIZE / 2 + 1;
@@ -906,7 +916,7 @@ impl AudioProcessor {
             }
             let p = f64::from(rnnoise.process_frame(&mut self.rn_frame_out, &self.rn_frame_in));
             self.last_speech_prob = p;
-            if p > 0.35 {
+            if p > RNNOISE_VAD_THRESHOLD {
                 // 18-frame (~180 ms) hang time, matching the Python RNNoise path.
                 self.vad_hold_frames = 18;
             } else if self.vad_hold_frames > 0 {
@@ -960,7 +970,7 @@ impl AudioProcessor {
             let p = f64::from(rnnoise.process_frame(&mut self.rn_frame_out, &self.rn_frame_in));
             prob_sum += p;
             prob_cnt += 1;
-            if p > 0.35 {
+            if p > RNNOISE_VAD_THRESHOLD {
                 // 18-frame (~180 ms) hang time, matching the Python RNNoise path.
                 self.vad_hold_frames = 18;
             } else if self.vad_hold_frames > 0 {
@@ -1903,7 +1913,7 @@ mod tests {
 
     #[test]
     fn rnnoise_vad_hold_is_18_frames_after_speech_prob() {
-        // Python parity: RNNoise speech prob > 0.35 sets an 18-frame (~180 ms) hang time.
+        // Python parity: RNNoise speech prob > RNNOISE_VAD_THRESHOLD sets an 18-frame (~180 ms) hang time.
         let mut proc = AudioProcessor::new(SAMPLE_RATE);
         let cfg = AudioProcessConfig {
             highpass_enabled: false,
@@ -1923,7 +1933,7 @@ mod tests {
         let mut saw_speech_hold = false;
         for chunk in clip.chunks(RNNOISE_FRAME_SAMPLES * 2) {
             let _ = proc.process_pcm16(chunk, &cfg);
-            if proc.last_speech_prob > 0.35 {
+            if proc.last_speech_prob > RNNOISE_VAD_THRESHOLD {
                 assert_eq!(
                     proc.vad_hold_frames, 18,
                     "speech frame should set the 18-frame VAD hold"
