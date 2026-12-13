@@ -69,6 +69,62 @@ pub(crate) fn reclaim_heap() {
     }
 }
 
+/// Parse `/proc/self/maps` text into `(start, len)` ranges of read-only,
+/// private mappings backed by `exe` (the daemon's own text/rodata).
+fn exe_readonly_ranges(maps: &str, exe: &str) -> Vec<(usize, usize)> {
+    maps.lines()
+        .filter_map(|line| {
+            let mut it = line.split_whitespace();
+            let range = it.next()?;
+            let perms = it.next()?;
+            let path = it.nth(3)?;
+            let pb = perms.as_bytes();
+            if pb.len() != 4 || pb[1] == b'w' || pb[3] != b'p' || path != exe {
+                return None;
+            }
+            let (a, b) = range.split_once('-')?;
+            let (a, b) = (
+                usize::from_str_radix(a, 16).ok()?,
+                usize::from_str_radix(b, 16).ok()?,
+            );
+            (b > a).then_some((a, b - a))
+        })
+        .collect()
+}
+
+/// Like [`reclaim_heap`], and additionally ask the kernel to page out the
+/// daemon's own read-only file mappings (Linux >= 5.4, best effort).
+///
+/// Running the embedded DeepFilterNet3 model pages ~25 MB of `.rodata`/code
+/// from the binary into the process (PSS), none of which is heap, so
+/// `malloc_trim` cannot return it. `MADV_PAGEOUT` on clean, read-only,
+/// file-backed private pages is safe: they re-fault from the page cache on
+/// next use. Called only after audio goes idle.
+pub(crate) fn reclaim_idle_memory() {
+    reclaim_heap();
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(exe) = env::current_exe() else {
+            return;
+        };
+        let Some(exe) = exe.to_str() else {
+            return;
+        };
+        let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+            return;
+        };
+        for (start, len) in exe_readonly_ranges(&maps, exe) {
+            // SAFETY: the range is a live read-only private file mapping of
+            // this process taken from /proc/self/maps; MADV_PAGEOUT only
+            // hints the kernel to reclaim clean pages and never changes
+            // their contents or the mapping.
+            unsafe {
+                libc::madvise(start as *mut libc::c_void, len, libc::MADV_PAGEOUT);
+            }
+        }
+    }
+}
+
 fn worker_binary() -> Option<PathBuf> {
     env::var("NVB_CAMERA_WORKER")
         .ok()
@@ -659,6 +715,28 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn exe_readonly_ranges_selects_only_private_readonly_exe_mappings() {
+        let exe = "/opt/nv/nvb-daemon";
+        let maps = "\
+55a000000000-55a000100000 r--p 00000000 00:26 1 /opt/nv/nvb-daemon
+55a000100000-55a000300000 r-xp 00100000 00:26 1 /opt/nv/nvb-daemon
+55a000300000-55a000310000 rw-p 00300000 00:26 1 /opt/nv/nvb-daemon
+55a000400000-55a000500000 r--p 00000000 00:26 2 /usr/lib/libc.so.6
+7f0000000000-7f0000100000 r--s 00000000 00:26 1 /opt/nv/nvb-daemon
+7f1000000000-7f1000100000 rw-p 00000000 00:00 0
+";
+        assert_eq!(
+            exe_readonly_ranges(maps, exe),
+            vec![(0x55a0_0000_0000, 0x10_0000), (0x55a0_0010_0000, 0x20_0000)]
+        );
+    }
+
+    #[test]
+    fn reclaim_idle_memory_is_callable() {
+        reclaim_idle_memory();
     }
 
     #[test]

@@ -743,7 +743,7 @@ async fn post_mic_stop(
         // The mic thread (and its AudioProcessor/models) has been joined and
         // dropped; return the freed heap pages to the OS so idle RSS falls
         // back instead of plateauing at the audio-working-set high-water mark.
-        camera::reclaim_heap();
+        camera::reclaim_idle_memory();
     }
     Json(json!({"ok": true, "message": "Stopped virtual microphone", "telemetry": st.telemetry()}))
         .into_response()
@@ -833,7 +833,7 @@ async fn post_spk_stop(
     if was_running {
         // See post_mic_stop: processors are dropped when the engine threads
         // are joined; trim the heap so idle RSS does not plateau.
-        camera::reclaim_heap();
+        camera::reclaim_idle_memory();
     }
     Json(json!({"ok": true, "message": "Stopped virtual speakers", "telemetry": st.telemetry()}))
         .into_response()
@@ -890,7 +890,18 @@ async fn post_spk_sample(
         .and_then(Value::as_str)
         .unwrap_or("fan")
         .to_string();
-    match st.audio.build_speaker_sample(&kind) {
+    // The sample runs ~1 s of DSP plus model construction: keep it off the async
+    // executor, and return the freed model heap to the OS afterwards (the
+    // opt-in `audio_retained_info` bench checkpoint measured ~25 MB retained).
+    let audio = Arc::clone(&st);
+    let result = tokio::task::spawn_blocking(move || {
+        let r = audio.audio.build_speaker_sample(&kind);
+        camera::reclaim_idle_memory();
+        r
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("sample task failed: {e}")));
+    match result {
         Ok(mut val) => {
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("ok".to_string(), Value::Bool(true));
