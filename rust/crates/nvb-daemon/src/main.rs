@@ -2010,6 +2010,7 @@ mod tests {
     #[tokio::test]
     async fn audio_config_routes_return_500_on_poisoned_lock() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
 
         let cfg_path = std::env::temp_dir().join(format!(
             "nvb_poison_{}_{}.json",

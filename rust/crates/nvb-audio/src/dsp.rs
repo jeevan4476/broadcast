@@ -1907,6 +1907,7 @@ mod tests {
         let mut proc = AudioProcessor::new(SAMPLE_RATE);
         let cfg = AudioProcessConfig {
             highpass_enabled: false,
+            highpass_hz: 85.0,
             noise_removal_enabled: true,
             noise_removal_strength: 0.9,
             room_echo_removal_enabled: false,
@@ -1942,7 +1943,7 @@ mod tests {
         // Python parity / typing_echo fix: with a neural backend and no VAD speech,
         // loud non-speech (fan noise standing in for keyboard clicks) must not pull
         // the AGC gain up. AGC-on output should track AGC-off output closely.
-        let clip = generate_sample_clip("pure_noise", SAMPLE_RATE, 1.5);
+        let clip = generate_sample_clip("pure_noise", SAMPLE_RATE, 3.0);
         let base = AudioProcessConfig {
             highpass_enabled: true,
             highpass_hz: 85.0,
@@ -1972,8 +1973,11 @@ mod tests {
             out_on.extend_from_slice(&proc_on.process_pcm16(chunk, &cfg_on));
         }
 
-        let (off_rms, _) = compute_rms_db(&pcm16_to_f32(&out_off));
-        let (on_rms, _) = compute_rms_db(&pcm16_to_f32(&out_on));
+        // Skip the first second: the RNNoise GRU is cold and briefly reports VAD
+        // speech on stationary noise (AGC gain then decays back to unity).
+        let skip = SAMPLE_RATE as usize * 2; // 1 s of pcm16 bytes
+        let (off_rms, _) = compute_rms_db(&pcm16_to_f32(&out_off[skip..]));
+        let (on_rms, _) = compute_rms_db(&pcm16_to_f32(&out_on[skip..]));
         assert!(
             on_rms < off_rms + 2.0,
             "AGC boosted non-speech noise: off={off_rms:.1} dB on={on_rms:.1} dB"
