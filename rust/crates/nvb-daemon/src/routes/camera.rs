@@ -125,10 +125,39 @@ pub fn default_snapshot_dir() -> PathBuf {
     home.join("Pictures").join("NVIDIA Broadcast")
 }
 
+/// Local wall-clock time as `YYYYmmdd_HHMMSS` (replaces `chrono`, which is
+/// flagged unmaintained, RUSTSEC-2026-0543). Falls back to epoch seconds if
+/// the C library cannot break the time down.
+fn local_timestamp() -> String {
+    // SAFETY: `time(NULL)` has no preconditions; `localtime_r` writes only into
+    // the zero-initialised `tm` we own and is thread-safe (unlike `localtime`).
+    let (secs, tm) = unsafe {
+        let secs = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        let ok = !libc::localtime_r(&secs, &mut tm).is_null();
+        (secs, ok.then_some(tm))
+    };
+    match tm {
+        Some(tm) => format_stamp(
+            i64::from(tm.tm_year) + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+        ),
+        None => secs.to_string(),
+    }
+}
+
+fn format_stamp(year: i64, mon: i32, day: i32, hour: i32, min: i32, sec: i32) -> String {
+    format!("{year:04}{mon:02}{day:02}_{hour:02}{min:02}{sec:02}")
+}
+
 /// Writes `jpeg` to a timestamped file in `dir` (created if missing); returns the path.
 fn write_snapshot(dir: &Path, jpeg: &[u8]) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
-    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
+    let stamp = local_timestamp();
     let path = dir.join(format!("NBX_Snapshot_{stamp}.jpg"));
     std::fs::write(&path, jpeg)?;
     Ok(path)
@@ -265,6 +294,18 @@ fn persist_control(st: &AppState, ctrl: &str, val: i64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn snapshot_stamp_matches_strftime_layout() {
+        assert_eq!(super::format_stamp(2026, 12, 7, 9, 5, 3), "20261207_090503");
+        let s = super::local_timestamp();
+        assert_eq!(s.len(), 15, "{s}");
+        assert_eq!(s.as_bytes()[8], b'_');
+        assert!(s
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| i == 8 || b.is_ascii_digit()));
+    }
+
     use super::*;
     use crate::{build_router, AppState};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

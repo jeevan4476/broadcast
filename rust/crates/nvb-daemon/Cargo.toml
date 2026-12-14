@@ -15,4 +15,3 @@ tokio.workspace = true
 tokio-stream.workspace = true
 libc.workspace = true
 image.workspace = true
-chrono.workspace = true
