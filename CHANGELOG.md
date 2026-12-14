@@ -9,6 +9,9 @@ All notable changes, root-cause engineering notes, and audio/video fixes for **B
 ### Removed
 - **Legacy Python backend (`nv_broadcast/`, `requirements.txt`) removed.** The runtime is now Rust-only; `NVB_ENGINE=python` prints one line ("the Python engine was removed") and continues with Rust. Python 3 is needed only for the optional bench harness (`bench/` replays the frozen final Python numbers in `bench/reference/python_reference.json`). `rust/fixtures/` are frozen golden outputs of the retired backend and must not be regenerated.
 
+### Added
+- **`rnnoise_c` audio backend: RNNoise 0.2 through a vendored C FFI crate (`rust/crates/nvb-rnnoise`).** Same net the frozen Python chain used via `pyrnnoise` (RNNoise `main` @ `70f1d25`, BSD-3), built statically with `cc` (x86_64 runtime SSE4.1/AVX2 dispatch), weights embedded, no system library needed. Opt-in via `nvb-cli bench audio-* --backend rnnoise_c` (aliases `rnnoise2`, `librnnoise`); falls back to `nnnoiseless` if the model cannot load. `typing_echo` Voice-SNR gain +6.3 → +9.8 dB (Python +12.0); NR-only stage at parity. Costs ~0.7 ms p50 per 10 ms frame (cheaper than DFN3), so `nnnoiseless` remains the bench default and DFN3 the product default. Golden-tested against `pyrnnoise` probabilities; a vendored-source `fclose(garbage)` bug was patched (see `rust/crates/nvb-rnnoise/VENDOR.md`).
+
 ### Changed
 - **Electron UI spawns `nvb-daemon`** (`ui/daemon.js`: `$NVB_DAEMON_BIN` → release → debug → PATH) instead of `python -m nv_broadcast.server`; the running-daemon attach path is unchanged.
 - **Benchmark harness replays the frozen Python reference** (`PythonReferenceAdapter`) instead of running live Python; gates compare Rust against the frozen numbers and reports label the column "Python (frozen 2026-12-06)".

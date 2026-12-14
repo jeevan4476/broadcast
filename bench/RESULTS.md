@@ -137,7 +137,7 @@
 
 ## Known gaps / follow-ups
 
-- **`typing_echo` Voice-SNR gain: Rust +6.3 dB vs frozen Python +12.0 dB** (was +3.2 dB). The Python chain was re-run locally from git history to confirm the reference; the remaining gap is isolated to the RNNoise (`nnnoiseless`) stage on reverberant input, not the surrounding DSP. The product default backend (DeepFilterNet3) scores +20.3 dB on the same clip. Details and ablations in [docs/audit-2026-12.md](../docs/audit-2026-12.md).
+- **`typing_echo` Voice-SNR gain: Rust +6.3 dB vs frozen Python +12.0 dB** (was +3.2 dB). The Python chain was re-run locally from git history to confirm the reference; the remaining gap is isolated to the RNNoise stage on reverberant input (`nnnoiseless` embeds an older net than the `pyrnnoise` the Python chain used), not the surrounding DSP. The opt-in `--backend rnnoise_c` (vendored RNNoise 0.2 over C FFI, same net as `pyrnnoise`) scores **+9.8 dB** with the NR-only stage at parity; the rest is AGC2 shaping. The product default backend (DeepFilterNet3) scores +20.3 dB on the same clip. Details and ablations in [docs/audit-2026-12.md](../docs/audit-2026-12.md).
 - **`studio_voice_*` rows trail Python by 4–7 dB by design:** the Python chain forced the echo pass on with Studio Voice; the Rust chain deliberately does not (forcing it in the bench config gives +18.7 to +20.8 dB).
 - **`audio_retained_info` (opt-in, informational):** 3.0 MB after `/api/audio/speaker/sample` (was 33.3 MB before `reclaim_idle_memory()`; the retained memory was file-backed `.rodata`/text from the embedded model, not heap).
 - Face lock-rate is not part of this harness and was not measured in this capture.

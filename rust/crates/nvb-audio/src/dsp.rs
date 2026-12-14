@@ -30,15 +30,63 @@ use crate::{
     SAMPLE_RATE,
 };
 
-/// RNNoise speech-probability threshold that (re)arms the VAD hang time.
+/// RNNoise speech-probability threshold that (re)arms the VAD hang time for the pure-Rust
+/// `nnnoiseless` backend.
 ///
-/// The frozen Python chain used `pyrnnoise` with a 0.35 threshold. The pure-Rust
-/// `nnnoiseless` port reports noticeably higher probabilities on keyboard clicks
-/// and reverb tails (measured on the bench corpus: with 0.35 the hang time keeps
-/// attenuation and the gate open for 46% of `typing` silence frames vs 19% for
-/// pyrnnoise). 0.7 restores Python's effective false-trigger rate while still
-/// detecting >= 99% of speech frames.
+/// The frozen Python chain used `pyrnnoise` (RNNoise 0.2) with a 0.35 threshold. The
+/// pure-Rust `nnnoiseless` port carries the older 2018 model and reports noticeably higher
+/// probabilities on keyboard clicks and reverb tails (measured on the bench corpus: with
+/// 0.35 the hang time keeps attenuation and the gate open for 46% of `typing` silence
+/// frames vs 19% for pyrnnoise). 0.7 restores Python's effective false-trigger rate while
+/// still detecting >= 99% of speech frames.
 const RNNOISE_VAD_THRESHOLD: f64 = 0.7;
+
+/// Threshold for the vendored RNNoise 0.2 C backend: it is the same model Python used, so
+/// the original 0.35 is the parity value.
+const RNNOISE_C_VAD_THRESHOLD: f64 = 0.35;
+
+/// RNNoise engine behind the `rnnoise` neural path: pure-Rust `nnnoiseless` (older model)
+/// or the vendored C RNNoise 0.2 (`nvb-rnnoise`, same model as the retired Python backend).
+enum RnEngine {
+    Pure(Box<DenoiseState<'static>>),
+    C(Box<nvb_rnnoise::Rnnoise>),
+}
+
+impl RnEngine {
+    fn new_pure() -> Self {
+        Self::Pure(DenoiseState::new())
+    }
+
+    fn new_c() -> Option<Self> {
+        nvb_rnnoise::Rnnoise::new().map(|r| Self::C(Box::new(r)))
+    }
+
+    /// A fresh stream of the same kind (used by `reset`).
+    fn fresh(&self) -> Self {
+        match self {
+            Self::Pure(_) => Self::new_pure(),
+            Self::C(_) => Self::new_c().unwrap_or_else(Self::new_pure),
+        }
+    }
+
+    fn vad_threshold(&self) -> f64 {
+        match self {
+            Self::Pure(_) => RNNOISE_VAD_THRESHOLD,
+            Self::C(_) => RNNOISE_C_VAD_THRESHOLD,
+        }
+    }
+
+    fn process_frame(
+        &mut self,
+        out: &mut [f32; RNNOISE_FRAME_SAMPLES],
+        input: &[f32; RNNOISE_FRAME_SAMPLES],
+    ) -> f32 {
+        match self {
+            Self::Pure(d) => d.process_frame(out, input),
+            Self::C(r) => r.process_frame(out, input),
+        }
+    }
+}
 
 const STFT_FRAME_SIZE: usize = 512;
 const STFT_HOP_SIZE: usize = STFT_FRAME_SIZE / 2;
@@ -54,6 +102,9 @@ pub enum AudioBackend {
     DeepFilterNet,
     /// DeepFilterNet3 with DFN3's official post-filter (`pf_beta = 0.02`).
     DeepFilterNetPostFilter,
+    /// Vendored C RNNoise 0.2 (`nvb-rnnoise`): the newer model the retired Python backend
+    /// used via `pyrnnoise`. Falls back to `nnnoiseless` if the C model cannot load.
+    RnnoiseC,
     /// Pure-STFT spectral Wiener fallback (no neural denoiser).
     Dsp,
 }
@@ -66,6 +117,7 @@ impl AudioBackend {
             "deepfilternet" | "deepfilternet3" | "dfn3" | "deep_filter" | "deepfilternet_raw"
             | "dfn3_raw" => Self::DeepFilterNet,
             "deepfilternet_pf" | "dfn3_pf" | "deepfilternet3_pf" => Self::DeepFilterNetPostFilter,
+            "rnnoise_c" | "rnnoise2" | "librnnoise" => Self::RnnoiseC,
             "dsp" | "wiener" => Self::Dsp,
             _ => Self::Nnnoiseless,
         }
@@ -80,6 +132,7 @@ impl AudioBackend {
             "" | "auto" | "deepfilternet" | "deepfilternet3" | "dfn3" | "deep_filter"
             | "deepfilternet_raw" | "dfn3_raw" => Self::DeepFilterNet,
             "deepfilternet_pf" | "dfn3_pf" | "deepfilternet3_pf" => Self::DeepFilterNetPostFilter,
+            "rnnoise_c" | "rnnoise2" | "librnnoise" => Self::RnnoiseC,
             "pyrnnoise" | "nnnoiseless" | "rnnoise" | "rnnoise_ladspa" | "webrtc_aec" => {
                 Self::Nnnoiseless
             }
@@ -93,6 +146,7 @@ impl AudioBackend {
             Self::Nnnoiseless => "nnnoiseless",
             Self::DeepFilterNet => "deepfilternet3",
             Self::DeepFilterNetPostFilter => "deepfilternet3_pf",
+            Self::RnnoiseC => "rnnoise_c",
             Self::Dsp => "dsp",
         }
     }
@@ -435,7 +489,7 @@ pub struct AudioProcessor {
     pub last_meter: AudioMeterReading,
 
     // Neural RNNoise state & ring buffers (pre-allocated)
-    rnnoise: Option<Box<DenoiseState<'static>>>,
+    rnnoise: Option<RnEngine>,
     // Neural DeepFilterNet3 state (pure-Rust tract, lazily allocated only when selected)
     dfnet: Option<Box<DfTract>>,
     df_post_filter: bool,
@@ -517,10 +571,14 @@ impl AudioProcessor {
                     }
                     match DfTract::new(DfParams::default(), &rp) {
                         Ok(df) => (None, Some(Box::new(df)), backend.as_str()),
-                        Err(_) => (Some(DenoiseState::new()), None, "nnnoiseless"),
+                        Err(_) => (Some(RnEngine::new_pure()), None, "nnnoiseless"),
                     }
                 }
-                AudioBackend::Nnnoiseless => (Some(DenoiseState::new()), None, "nnnoiseless"),
+                AudioBackend::RnnoiseC => match RnEngine::new_c() {
+                    Some(e) => (Some(e), None, "rnnoise_c"),
+                    None => (Some(RnEngine::new_pure()), None, "nnnoiseless"),
+                },
+                AudioBackend::Nnnoiseless => (Some(RnEngine::new_pure()), None, "nnnoiseless"),
                 AudioBackend::Dsp => (None, None, "dsp"),
             }
         } else {
@@ -579,8 +637,8 @@ impl AudioProcessor {
     }
 
     pub fn reset(&mut self) {
-        if self.rnnoise.is_some() {
-            self.rnnoise = Some(DenoiseState::new());
+        if let Some(old) = self.rnnoise.as_ref() {
+            self.rnnoise = Some(old.fresh());
         }
         if self.dfnet.is_some() {
             let mut rp = RuntimeParams::default_with_ch(1).with_thresholds(-100.0, 100.0, 100.0);
@@ -906,6 +964,7 @@ impl AudioProcessor {
         let Some(rnnoise) = self.rnnoise.as_mut() else {
             return 0.0;
         };
+        let vad_threshold = rnnoise.vad_threshold();
 
         // Fast zero-copy path when input is exactly 1 frame (480 samples) and buffers are empty
         let s = strength.clamp(0.0, 1.0) as f32;
@@ -918,7 +977,7 @@ impl AudioProcessor {
             }
             let p = f64::from(rnnoise.process_frame(&mut self.rn_frame_out, &self.rn_frame_in));
             self.last_speech_prob = p;
-            if p > RNNOISE_VAD_THRESHOLD {
+            if p > vad_threshold {
                 // 18-frame (~180 ms) hang time, matching the Python RNNoise path.
                 self.vad_hold_frames = 18;
             } else if self.vad_hold_frames > 0 {
@@ -972,7 +1031,7 @@ impl AudioProcessor {
             let p = f64::from(rnnoise.process_frame(&mut self.rn_frame_out, &self.rn_frame_in));
             prob_sum += p;
             prob_cnt += 1;
-            if p > RNNOISE_VAD_THRESHOLD {
+            if p > vad_threshold {
                 // 18-frame (~180 ms) hang time, matching the Python RNNoise path.
                 self.vad_hold_frames = 18;
             } else if self.vad_hold_frames > 0 {
@@ -1940,6 +1999,59 @@ mod tests {
         for n in ["deepfilternet_raw", "dfn3_raw"] {
             assert_eq!(AudioBackend::from_config_str(n), AudioBackend::from_name(n));
         }
+    }
+
+    #[test]
+    fn rnnoise_c_backend_names_and_processing() {
+        for n in ["rnnoise_c", "rnnoise2", "librnnoise", "RNNoise_C"] {
+            assert_eq!(AudioBackend::from_name(n), AudioBackend::RnnoiseC, "{n}");
+            assert_eq!(
+                AudioBackend::from_config_str(n),
+                AudioBackend::RnnoiseC,
+                "{n}"
+            );
+        }
+        assert_eq!(AudioBackend::RnnoiseC.as_str(), "rnnoise_c");
+        // Plain "rnnoise" stays the pure-Rust engine.
+        assert_eq!(
+            AudioBackend::from_name("rnnoise"),
+            AudioBackend::Nnnoiseless
+        );
+
+        let mut proc = AudioProcessor::with_backend(SAMPLE_RATE, AudioBackend::RnnoiseC);
+        assert_eq!(proc.backend_name, "rnnoise_c");
+        let cfg = AudioProcessConfig {
+            highpass_enabled: true,
+            highpass_hz: 85.0,
+            noise_removal_enabled: true,
+            noise_removal_strength: 0.9,
+            room_echo_removal_enabled: false,
+            room_echo_removal_strength: 0.5,
+            studio_voice_enabled: false,
+            studio_voice_profile: "default".to_string(),
+            noise_gate_enabled: false,
+            noise_gate_db: -46.0,
+            auto_gain_enabled: false,
+            auto_gain_target_db: -16.0,
+        };
+        let clip = generate_sample_clip("fan", SAMPLE_RATE, 2.0);
+        let out = proc.process_pcm16(&clip, &cfg);
+        assert_eq!(out.len(), clip.len());
+        let rms = |x: &[u8]| {
+            let n = (x.len() / 2).max(1) as f64;
+            (x.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f64::from(i16::from_le_bytes(*c)).powi(2))
+                .sum::<f64>()
+                / n)
+                .sqrt()
+        };
+        assert!(rms(&out) < rms(&clip), "fan noise should be attenuated");
+        // reset() must rebuild a fresh C engine without crashing.
+        proc.reset();
+        let again = proc.process_pcm16(&clip, &cfg);
+        assert_eq!(again.len(), clip.len());
     }
 
     #[test]

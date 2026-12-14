@@ -9,6 +9,7 @@ deep-filter-rt.workspace = true
 ndarray.workspace = true
 nnnoiseless.workspace = true
 nvb-core.workspace = true
+nvb-rnnoise.workspace = true
 realfft.workspace = true
 serde.workspace = true
 serde_json.workspace = true

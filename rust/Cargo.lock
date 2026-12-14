@@ -1189,6 +1189,7 @@ dependencies = [
  "ndarray",
  "nnnoiseless",
  "nvb-core",
+ "nvb-rnnoise",
  "realfft",
  "serde",
  "serde_json",
@@ -1247,6 +1248,13 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-stream",
+]
+
+[[package]]
+name = "nvb-rnnoise"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

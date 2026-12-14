@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/nvb-core",
     "crates/nvb-audio",
+    "crates/nvb-rnnoise",
     "crates/nvb-video",
     "crates/nvb-daemon",
     "crates/nvb-cli",
@@ -36,4 +37,5 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync",
 tokio-stream = "0.1"
 nvb-core = { path = "crates/nvb-core" }
 nvb-audio = { path = "crates/nvb-audio" }
+nvb-rnnoise = { path = "crates/nvb-rnnoise" }
 nvb-video = { path = "crates/nvb-video" }
