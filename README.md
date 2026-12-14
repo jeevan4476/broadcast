@@ -13,7 +13,7 @@ Native Rust + GPU-accelerated Linux recreation of NVIDIA Broadcast 2.3.0 for Pip
 - **Virtual Camera (`NVIDIA Broadcast Camera`)**
   - Isolated short-lived `nvb-camera-worker` process running **Robust Video Matting (`rvm_mobilenetv3_fp32.onnx`)** via dynamic ONNX Runtime CUDA (`rvm_cuda`), CPU (`rvm_cpu`), or pure-Rust `fast_portrait` fallback.
   - Background Blur (`performance` / `quality`), Background Replacement (custom image or 4 studio presets), Background Removal (chroma key), Auto Frame, edge-preserving Video Noise Removal, Virtual Key Light, Vignette, Mirror, and Split Preview.
-  - **Worker-exit VRAM reclamation:** exiting the isolated camera worker returns GPU VRAM to **0 MiB** immediately after a video call ends (daemon idle PSS is 8.0 MB; see the post-CUDA RAM known gap in [bench/RESULTS.md](bench/RESULTS.md)).
+  - **Worker-exit VRAM reclamation:** exiting the isolated camera worker returns GPU VRAM to **0 MiB** immediately after a video call ends (daemon idle PSS is ~8 MB and returns to ~4–8 MB after a video call).
 - **Offline File & Screen-Recording Processor (`Files` tab & `process-file` CLI)**
   - Clean audio/video recordings (`.wav`, `.mp3`, `.m4a`, `.flac`, `.mp4`, `.mkv`, `.webm`, `.mov`, `.avi`) using your active Broadcast effects.
   - Supports lossless `-c:v copy` video pass-through (`--no-video`) for ultra-fast voice cleanup on screen recordings, plus isolated GPU video effect rendering (`h264_nvenc` → `libx264` → `libopenh264` → `mpeg4`).
@@ -22,21 +22,21 @@ Native Rust + GPU-accelerated Linux recreation of NVIDIA Broadcast 2.3.0 for Pip
 
 ## Benchmark Snapshot (Baseline vs Python (frozen 2026-12-06) vs Rust)
 
-Measured 2026-12-06 with the unified 7-suite harness on Linux (`--profile full --rust-release`, RTX CUDA; Python column = frozen 2026-12-06 reference) — **10 / 11 acceptance gates PASS** (post-CUDA-call idle RAM gate fails at 45.9 MB vs the ≤25 MB target; see Known gaps in [bench/RESULTS.md](bench/RESULTS.md)). See [bench/RESULTS.md](bench/RESULTS.md) for the complete 7-suite tables.
+Measured 2026-12-14 with the unified 7-suite harness on Linux (`--profile full --rust-release`, RTX CUDA; Python column = frozen 2026-12-06 reference) — **11 / 11 acceptance gates PASS** (known audio gaps in [bench/RESULTS.md](bench/RESULTS.md)). See [bench/RESULTS.md](bench/RESULTS.md) for the complete 7-suite tables.
 
 | Metric | Baseline | Python (frozen 2026-12-06) | Rust | Result |
 | --- | ---: | ---: | ---: | --- |
-| Idle daemon RAM (PSS) | 0.0 MB | 117.7 MB | **8.0 MB** | **15x less RAM** |
-| Post-CUDA-call idle RAM / VRAM | 0.0 MB / 0 MiB | 1,292.1 MB / 0 MiB | **45.9 MB / 0 MiB** | **28x less, 0 MiB VRAM (gate FAIL vs ≤25 MB)** |
-| Active CPU video RAM (PSS) | 0.0 MB | 530.3 MB | **647.1 MB** | Worker RSS while active (reclaimed on exit) |
-| Audio 10 ms frame `p99` latency | 0.000 ms | 1.083 ms | **0.102 ms** | **10.6x lower (0 dropouts)** |
+| Idle daemon RAM (PSS) | 0.0 MB | 117.7 MB | **8.1 MB** | **15x less RAM** |
+| Post-CUDA-call idle RAM / VRAM | 0.0 MB / 0 MiB | 1,292.1 MB / 0 MiB | **3.8 MB / 0 MiB** | **340x less, 0 MiB VRAM (gate PASS ≤25 MB)** |
+| Active CPU video RAM (PSS) | 0.0 MB | 530.3 MB | **500.5 MB** | Worker RSS while active (reclaimed on exit) |
+| Audio 10 ms frame `p99` latency | 0.000 ms | 1.083 ms | **0.283 ms** | **3.8x lower (0 dropouts)** |
 | Audio `fan` Voice-SNR gain | 0.0 dB | +12.0 dB | **+12.1 dB** | **Parity** |
-| CLI cold start (`--version` `p50`) | N/A | 1,414.4 ms | **3.3 ms** | **429x faster** |
-| Daemon cold boot to `READY` | N/A | 1,399.5 ms | **14.9 ms** | **94x faster** |
-| HTTP `GET /api/state` `p95` | N/A | 553.56 ms | **1.88 ms** | **294x lower `p95`** |
+| CLI cold start (`--version` `p50`) | N/A | 1,414.4 ms | **3.8 ms** | **374x faster** |
+| Daemon cold boot to `READY` | N/A | 1,399.5 ms | **22.6 ms** | **62x faster** |
+| HTTP `GET /api/state` `p95` | N/A | 553.56 ms | **1.51 ms** | **366x lower `p95`** |
 | Idle background wakeups | 0.0 /s | 2.0 /s | **0.0 /s** | **Zero idle wakeups** |
-| 720p RTX CUDA `video_noise_removal` | 1000 fps | 15.8 fps | **150.4 fps** | **9.5x faster** |
-| 720p RTX CUDA `background_blur_quality` | 1000 fps | 29.4 fps | **60.2 fps** | **PASS (`>= 28 fps`)** |
+| 720p RTX CUDA `video_noise_removal` | 1000 fps | 15.8 fps | **115.7 fps** | **7.3x faster** |
+| 720p RTX CUDA `background_blur_quality` | 1000 fps | 29.4 fps | **70.6 fps** | **PASS (`>= 28 fps`)** |
 | Reliability & anti-loop invariants | N/A | 5/5 | **5/5** | **100% PASS** |
 
 ## Repository & Module Documentation

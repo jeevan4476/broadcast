@@ -62,7 +62,9 @@ impl AudioBackend {
     /// Parse an explicit CLI/benchmark backend selector (defaults to `Nnnoiseless` for benchmark parity).
     pub fn from_name(name: &str) -> Self {
         match name.trim().to_ascii_lowercase().as_str() {
-            "deepfilternet" | "deepfilternet3" | "dfn3" | "deep_filter" => Self::DeepFilterNet,
+            // `*_raw` = DFN3 with the post-filter off (pf_beta = 0), same as plain DFN3.
+            "deepfilternet" | "deepfilternet3" | "dfn3" | "deep_filter" | "deepfilternet_raw"
+            | "dfn3_raw" => Self::DeepFilterNet,
             "deepfilternet_pf" | "dfn3_pf" | "deepfilternet3_pf" => Self::DeepFilterNetPostFilter,
             "dsp" | "wiener" => Self::Dsp,
             _ => Self::Nnnoiseless,
@@ -1909,6 +1911,35 @@ mod tests {
             s_out_rms < -48.0,
             "AGC2 must not pump silence: {s_out_rms:.1} dB"
         );
+    }
+
+    #[test]
+    fn cli_backend_names_cover_every_documented_selector() {
+        // `nvb-cli bench audio-file --backend deepfilternet_raw` used to fall
+        // through to nnnoiseless silently; from_name must agree with from_config_str.
+        for n in ["deepfilternet", "deepfilternet_raw", "dfn3_raw", "dfn3"] {
+            assert_eq!(
+                AudioBackend::from_name(n),
+                AudioBackend::DeepFilterNet,
+                "{n}"
+            );
+        }
+        for n in ["deepfilternet_pf", "dfn3_pf"] {
+            assert_eq!(
+                AudioBackend::from_name(n),
+                AudioBackend::DeepFilterNetPostFilter,
+                "{n}"
+            );
+        }
+        assert_eq!(AudioBackend::from_name("dsp"), AudioBackend::Dsp);
+        assert_eq!(
+            AudioBackend::from_name("nnnoiseless"),
+            AudioBackend::Nnnoiseless
+        );
+        assert_eq!(AudioBackend::from_name("bogus"), AudioBackend::Nnnoiseless);
+        for n in ["deepfilternet_raw", "dfn3_raw"] {
+            assert_eq!(AudioBackend::from_config_str(n), AudioBackend::from_name(n));
+        }
     }
 
     #[test]
